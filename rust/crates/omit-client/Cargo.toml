@@ -1,0 +1,24 @@
+[package]
+name = "omit-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "omit"
+path = "src/main.rs"
+
+[dependencies]
+omit-core = { path = "../omit-core" }
+tokio.workspace = true
+tokio-stream.workspace = true
+axum.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rand.workspace = true
+argon2.workspace = true
+chacha20poly1305.workspace = true

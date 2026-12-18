@@ -1,0 +1,60 @@
+{
+  "source": "https://engy.ai/pricing",
+  "read_on": "2026-12-18",
+  "unit": "micro-USD per 1M tokens",
+  "margin_bps": 2000,
+  "models": {
+    "ergo-1.0": {
+      "input": 650000,
+      "output": 1950000
+    },
+    "kimi-k3.1-pro": {
+      "input": 240000,
+      "output": 6000000
+    },
+    "kimi-k3": {
+      "input": 400000,
+      "output": 8250000
+    },
+    "deepseek-v4.1-flash-1214": {
+      "input": 60000,
+      "output": 240000
+    },
+    "deepseek-v4.1-flash-1017": {
+      "input": 60000,
+      "output": 240000
+    },
+    "deepseek-v4-flash-0731": {
+      "input": 45000,
+      "output": 90000
+    },
+    "qwen4-35b-a3b": {
+      "input": 42000,
+      "output": 252000
+    },
+    "qwen3.8-27b": {
+      "input": 45000,
+      "output": 320000
+    },
+    "qwen3.6-35b-a3b": {
+      "input": 45000,
+      "output": 300000
+    },
+    "glm-5.3": {
+      "input": 980000,
+      "output": 3080000
+    },
+    "glm-5.3-flash": {
+      "input": 135000,
+      "output": 450000
+    },
+    "glm-5.2": {
+      "input": 680000,
+      "output": 1500000
+    }
+  },
+  "note": "Model ids are the ones the API returns at GET /v1/models. The pricing page prints the row for deepseek-v4.1-flash-1017 as 'deepseek-v4.1-flash1017' (no hyphen); the price is that row's.",
+  "unpriced": {
+    "deepseek-v4.1-flash": "Returned by GET /v1/models but has no row on https://engy.ai/pricing (checked 2026-12-18). Not offered until its price is confirmed; never priced by guess. Once known, move it to \"models\" and add it to gateway.example.json."
+  }
+}

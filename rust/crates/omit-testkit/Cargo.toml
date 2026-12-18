@@ -1,0 +1,18 @@
+[package]
+name = "omit-testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+omit-core = { path = "../omit-core" }
+omit-client = { path = "../omit-client" }
+tokio.workspace = true
+axum.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+rand.workspace = true

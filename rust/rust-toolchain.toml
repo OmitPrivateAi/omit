@@ -1,0 +1,3 @@
+# The RustCrypto crates used here need a recent stable toolchain.
+[toolchain]
+channel = "stable"

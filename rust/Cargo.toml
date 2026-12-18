@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = ["crates/omit-core", "crates/omit-gateway", "crates/omit-client", "crates/omit-testkit"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+blind-rsa-signatures = "0.19"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+tokio-stream = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "socks"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha3 = "0.12"
+rand = "0.10"
+rusqlite = { version = "0.44", features = ["bundled"] }
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
+chacha20poly1305 = "0.11"
+
+# RSA key generation and signing are very slow without optimisation.
+[profile.dev.package."*"]
+opt-level = 3
+[profile.test.package."*"]
+opt-level = 3
