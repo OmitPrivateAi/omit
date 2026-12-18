@@ -32,18 +32,22 @@ pub fn cost(p: &ModelPrice, input_tokens: u64, output_tokens: u64) -> u64 {
 /// Price in credits per 1000 tokens from a list price in micro-USD per million tokens and a
 /// margin in basis points: ceil(usd_per_1M * 2^20 / 1000 * (1 + margin)).
 pub fn price_per_1k(micro_usd_per_million: u64, margin_bps: u64) -> u64 {
-    let n = micro_usd_per_million as u128 * (1u128 << 20) * (10_000 + margin_bps as u128);
+    let n = (micro_usd_per_million as u128 * (1u128 << 20)).saturating_mul(10_000 + margin_bps as u128);
     u64::try_from(n.div_ceil(1_000_000 * 1_000 * 10_000)).unwrap_or(u64::MAX)
 }
 
-/// Short fingerprint of a price table (first 8 bytes of keccak256 over `id:input:output\n`
-/// lines in id order). Printed by the gateway and the client so tables can be compared.
-pub fn price_fingerprint(models: &std::collections::BTreeMap<String, ModelPrice>) -> String {
-    let mut buf = String::new();
+const PRICES_DOMAIN: &str = "omit-prices-v1\n";
+
+/// Hash of a price table: keccak256 over the domain line `omit-prices-v1` and one
+/// `id:input:output` line per model in id order (byte order), each line ending in a newline.
+/// The issuer commits this value on-chain with every weekly rate (`OmitCredits.weekPrices`),
+/// and a client refuses a table from the gateway whose hash differs.
+pub fn price_table_hash(models: &std::collections::BTreeMap<String, ModelPrice>) -> [u8; 32] {
+    let mut buf = String::from(PRICES_DOMAIN);
     for (id, p) in models {
         buf.push_str(&format!("{id}:{}:{}\n", p.input_per_1k, p.output_per_1k));
     }
-    crate::hex_encode(&crate::keccak256(buf.as_bytes())[..8])
+    crate::keccak256(buf.as_bytes())
 }
 
 /// Token estimate used only when the upstream reports no usage: one token per three bytes.
@@ -207,10 +211,28 @@ mod tests {
     fn price_formula() {
         // 1 USD per 1M tokens, no margin: 2^20 / 1000 = 1048.576 -> 1049 credits per 1k.
         assert_eq!(price_per_1k(1_000_000, 0), 1049);
-        // 0.045 USD per 1M with 20% margin: 0.045 * 1048.576 * 1.2 = 56.62 -> 57.
-        assert_eq!(price_per_1k(45_000, 2000), 57);
-        assert_eq!(price_per_1k(8_250_000, 2000), 10381);
-        assert_eq!(price_per_1k(0, 2000), 0);
+        // 0.045 USD per 1M with the 5% margin: 0.045 * 1048.576 * 1.05 = 49.55 -> 50.
+        assert_eq!(price_per_1k(45_000, 500), 50);
+        assert_eq!(price_per_1k(8_250_000, 500), 9084);
+        assert_eq!(price_per_1k(0, 500), 0);
+        // Absurd inputs saturate, they do not wrap.
+        assert_eq!(price_per_1k(u64::MAX, u64::MAX), u64::MAX);
+        assert_eq!(price_per_1k(1, u64::MAX), 1_934_281_311_384);
+    }
+
+    #[test]
+    fn price_table_hash_is_canonical() {
+        let mut a = std::collections::BTreeMap::new();
+        a.insert("m-b".to_string(), ModelPrice { input_per_1k: 2, output_per_1k: 3 });
+        a.insert("m-a".to_string(), ModelPrice { input_per_1k: 54, output_per_1k: 108 });
+        // Reproducible with: printf 'omit-prices-v1\nm-a:54:108\nm-b:2:3\n' | cast keccak
+        assert_eq!(price_table_hash(&a), crate::keccak256(b"omit-prices-v1\nm-a:54:108\nm-b:2:3\n"));
+        let mut b = a.clone();
+        b.get_mut("m-b").unwrap().output_per_1k = 4;
+        assert_ne!(price_table_hash(&a), price_table_hash(&b));
+        b = a.clone();
+        b.remove("m-b");
+        assert_ne!(price_table_hash(&a), price_table_hash(&b));
     }
 
     #[test]

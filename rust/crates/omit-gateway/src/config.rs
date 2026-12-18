@@ -59,14 +59,22 @@ fn d_chat_conc() -> usize {
 pub struct Config {
     /// Ethereum JSON-RPC endpoint.
     pub rpc_url: String,
+    /// Chain the contract lives on (1 for Ethereum mainnet). The gateway refuses to start when
+    /// the RPC node reports another chain.
+    pub chain_id: u64,
     /// OmitCredits contract address (0x...).
     pub contract: String,
     /// Block the contract was deployed in; log scans never go below it.
     #[serde(default)]
     pub deploy_block: u64,
-    /// Blocks a deposit must be buried under. Default: 0 on chain id 31337 (anvil), else 12.
+    /// Blocks a deposit must be buried under. Default: 0 on chain id 31337 (anvil); on any
+    /// other chain the deposit must be in a block the chain reports as finalized.
     #[serde(default)]
     pub confirmations: Option<u64>,
+    /// Check the epoch the RPC node reports against `genesis` and this host's clock.
+    /// Default: on, except on chain id 31337 where tests move the chain's time by hand.
+    #[serde(default)]
+    pub epoch_clock_check: Option<bool>,
     /// Directory with `epoch-<n>.json` secret key sets.
     pub key_dir: String,
     #[serde(default = "d_db")]
@@ -139,10 +147,10 @@ impl Config {
         Ok(cfg)
     }
 
-    /// keccak256 over the sorted `id:input:output` lines: lets users compare the price table
-    /// they were served with the one the operator publishes.
-    pub fn price_fingerprint(&self) -> String {
-        omit_core::chat::price_fingerprint(&self.models)
+    /// Hash of the price table (`omit_core::chat::price_table_hash`): the value the issuer
+    /// commits on-chain with each weekly rate and clients check the served table against.
+    pub fn price_table_hash(&self) -> [u8; 32] {
+        omit_core::chat::price_table_hash(&self.models)
     }
 
     /// The upstream key, from the environment only.
@@ -210,6 +218,7 @@ mod tests {
             assert_eq!(got.output_per_1k, price_per_1k(p["output"].as_u64().unwrap(), margin), "{id} output");
         }
         assert_eq!(cfg.upstream_url, "https://api.engy.ai/v1");
+        assert_eq!(cfg.chain_id, 1);
         // Every per-token model Engy lists is offered, except those without a published price.
         let unpriced: Vec<&str> = src["unpriced"].as_object().unwrap().keys().map(String::as_str).collect();
         for id in ENGY_MODELS {

@@ -52,6 +52,28 @@ pub fn bad_token() -> ApiError {
     ApiError::new(402, "bad_token", "a token is not valid")
 }
 
+/// Why a reported epoch was not adopted. Each is an alarm for the operator: the gateway keeps
+/// serving on the epoch it already had.
+pub const EPOCH_BACKWARDS: &str = "the chain node reported an epoch below the one already adopted";
+pub const EPOCH_JUMP: &str = "the chain node reported an epoch more than one above the one already adopted";
+pub const EPOCH_CLOCK: &str = "the epoch reported by the chain node disagrees with this host's clock";
+
+/// Decides whether the epoch a chain node reports may be adopted. `stored` is the highest
+/// epoch adopted so far, `clock` the range of epochs this host's clock allows (None when the
+/// clock check is off, as on a test chain whose time is moved by hand).
+/// The epoch never goes down. With a clock it must lie in the clock's range; without one it
+/// may rise by at most one per reading.
+pub fn accept_epoch(stored: Option<u64>, chain: u64, clock: Option<(u64, u64)>) -> Result<u64, &'static str> {
+    if stored.is_some_and(|s| chain < s) {
+        return Err(EPOCH_BACKWARDS);
+    }
+    match (clock, stored) {
+        (Some((lo, hi)), _) if chain < lo || chain > hi => Err(EPOCH_CLOCK),
+        (None, Some(s)) if chain > s + 1 => Err(EPOCH_JUMP),
+        _ => Ok(chain),
+    }
+}
+
 impl Engine {
     pub fn new(keys: BTreeMap<u64, SecretKeySet>, valid_epochs: u64, max_spend_tokens: usize, db: Db) -> Result<Self, String> {
         let first = keys.values().next().ok_or("no key sets loaded")?;
@@ -65,12 +87,41 @@ impl Engine {
                 return Err("all keys must have the same modulus size".into());
             }
         }
+        // Every key signs for exactly one epoch and one denomination. A key file copied to
+        // another epoch number would let its tokens count once per epoch.
+        let mut ders: Vec<&Vec<u8>> = keys.values().flat_map(|s| s.public.ders.iter()).collect();
+        ders.sort();
+        if ders.windows(2).any(|w| w[0] == w[1]) {
+            return Err("the same key appears in two key sets (was a key file copied to another epoch?)".into());
+        }
         Ok(Self { keys, valid_epochs: valid_epochs.max(1), max_spend_tokens, top, modulus_len, db })
     }
 
-    /// Tokens of `epoch` are accepted while the chain is in `epoch ..= epoch + valid_epochs - 1`.
+    /// Tokens of `epoch` are accepted while the chain is in `epoch ..= epoch + valid_epochs - 1`,
+    /// and never again once the database floor has passed the epoch.
     pub fn epoch_valid(&self, epoch: u64, current: u64) -> bool {
-        epoch <= current && current - epoch < self.valid_epochs && self.keys.contains_key(&epoch)
+        self.epoch_in_window(epoch, current) && self.keys.contains_key(&epoch)
+    }
+
+    fn epoch_in_window(&self, epoch: u64, current: u64) -> bool {
+        epoch <= current && current - epoch < self.valid_epochs && epoch >= self.db.floor()
+    }
+
+    /// Takes the epoch a chain node reported and returns the epoch to serve on. An accepted
+    /// epoch is stored (it never decreases) and expired rows are pruned behind a floor that
+    /// never decreases either. A refused one leaves everything as it was and returns the alarm
+    /// text together with the stored epoch, if there is one.
+    pub fn adopt_epoch(&self, chain: u64, clock: Option<(u64, u64)>) -> Result<u64, (&'static str, Option<u64>)> {
+        let stored = self.db.epoch().map_err(|_| ("database error", None))?;
+        let accepted = accept_epoch(stored, chain, clock).map_err(|why| (why, stored))?;
+        let now = match stored == Some(accepted) {
+            true => accepted,
+            false => self.db.advance_epoch(accepted).map_err(|_| ("database error", stored))?,
+        };
+        if self.db.floor() < self.oldest_valid(now) {
+            self.db.prune(self.oldest_valid(now)).map_err(|_| ("database error", stored))?;
+        }
+        Ok(now)
     }
 
     pub fn oldest_valid(&self, current: u64) -> u64 {
@@ -150,6 +201,18 @@ impl Engine {
         Ok(SpendPlan { spend_id, paid, change_epoch: current, change_hash, blinded, serials })
     }
 
+    /// Check of a swap: tokens in, the same value out as fresh blind signatures under the
+    /// current epoch's keys. A swap is a spend with no request and a cost of zero, so it is
+    /// marked, settled and recoverable exactly like one.
+    pub fn check_swap(&self, env: &SpendEnvelope, current: u64) -> Result<SpendPlan, ApiError> {
+        let (paid, serials, spend_id) = self.verify_tokens(&env.tokens, Some(current))?;
+        if env.change.epoch != current || !self.keys.contains_key(&current) {
+            return Err(ApiError::new(409, "stale_epoch", "change must be requested for the current epoch"));
+        }
+        let (blinded, change_hash) = self.check_change(&env.change, paid)?;
+        Ok(SpendPlan { spend_id, paid, change_epoch: current, change_hash, blinded, serials })
+    }
+
     /// Marks the tokens spent. After this returns Ok the spend must be settled.
     pub fn begin(&self, plan: &SpendPlan) -> Result<(), ApiError> {
         match self.db.begin_spend(&plan.spend_id, &plan.serials, &plan.change_hash, plan.paid, plan.change_epoch) {
@@ -200,8 +263,12 @@ impl Engine {
         if let Some(stored) = self.stored_redeem(order_id, &req_hash)? {
             return Ok(stored);
         }
-        if !self.epoch_valid(epoch, current) {
+        if !self.epoch_in_window(epoch, current) {
             return Err(ApiError::new(410, "epoch_expired", "the key epoch of this order is no longer valid"));
+        }
+        if !self.keys.contains_key(&epoch) {
+            // The order is fine; this gateway has not loaded the key set of its epoch.
+            return Err(ApiError::new(503, "unavailable", "the key set of this order's epoch is not loaded"));
         }
         let shape = decompose(credits, self.top);
         if blinded.len() != shape.len() || blinded.iter().zip(&shape).any(|((d, m), want)| d != want || m.len() != self.modulus_len) {
@@ -444,6 +511,111 @@ mod tests {
         assert_eq!(e.check_spend(&SpendEnvelope { tokens: other, change }, 1, 1).unwrap_err().code, "stale_epoch");
     }
 
+    /// Review H1. The gateway used to take the epoch from its chain node as it came and prune
+    /// when the number changed. One too-high answer followed by the true one (or a rollover
+    /// followed by a stale answer) made every pruned token and order good again.
+    #[test]
+    fn epoch_going_backwards_does_not_reopen_spent_tokens_or_redeemed_orders() {
+        let e = engine(&[0, 1, 2, 3]);
+        assert_eq!(e.adopt_epoch(2, None), Ok(2));
+        // An epoch 0 token is spent while the chain is in epoch 2; full refund as change.
+        let token = mint(&e, 0, &[3]);
+        let (pend1, c1) = change_for(&e, 2, 8);
+        let plan1 = e.check_spend(&SpendEnvelope { tokens: token.clone(), change: c1 }, 2, 8).unwrap();
+        e.begin(&plan1).unwrap();
+        assert_eq!(total(&unblind(&e, &pend1, &e.settle(&plan1, 0).unwrap()).1), 8);
+        // An order of epoch 0 is redeemed in epoch 2.
+        let order = [7u8; 32];
+        let mk = || -> Vec<(u8, Vec<u8>)> {
+            decompose(8, TOP).iter().map(|d| (*d, blind_new(&pubs(&e, 0).keys[*d as usize], 0, *d).unwrap().m)).collect()
+        };
+        e.redeem(&order, 0, 8, &mk(), 2).unwrap();
+        assert_eq!(e.redeem(&order, 0, 8, &mk(), 2).unwrap_err().code, "order_redeemed");
+
+        // The node reports epoch 3 once (a true rollover, or one wrong answer): adopted, pruned.
+        assert_eq!(e.adopt_epoch(3, None), Ok(3));
+        // The next answer is 2 again (lagging node, short reorg, or the answer before was
+        // wrong). It is refused and the gateway stays on 3.
+        assert_eq!(e.adopt_epoch(2, None), Err((EPOCH_BACKWARDS, Some(3))));
+        assert_eq!(e.db.epoch().unwrap(), Some(3));
+
+        // Even if some code path did hand the engine the old epoch number, nothing of epoch 0
+        // is accepted again: the floor in the database has passed it.
+        let mut both = token.clone();
+        both.extend(mint(&e, 2, &[0]));
+        let (_, c2) = change_for(&e, 2, 9);
+        assert_eq!(e.check_spend(&SpendEnvelope { tokens: both, change: c2 }, 2, 9).unwrap_err().code, "token_expired");
+        let (_, c3) = change_for(&e, 2, 8);
+        assert_eq!(e.check_spend(&SpendEnvelope { tokens: token.clone(), change: c3 }, 2, 8).unwrap_err().code, "token_expired");
+        assert_eq!(e.redeem(&order, 0, 8, &mk(), 2).unwrap_err().code, "order_redeemed");
+        assert_eq!(e.redeem(&[8u8; 32], 0, 8, &mk(), 2).unwrap_err().code, "epoch_expired");
+        // The serial itself is still on file as well: rows are kept one epoch past the floor.
+        let (_, c4) = change_for(&e, 3, 9);
+        let mut again = token;
+        again.extend(mint(&e, 3, &[0]));
+        assert_eq!(e.check_spend(&SpendEnvelope { tokens: again, change: c4 }, 3, 9).unwrap_err().code, "token_expired");
+    }
+
+    #[test]
+    fn epoch_adoption_rules() {
+        // Never down.
+        assert_eq!(accept_epoch(Some(5), 4, None), Err(EPOCH_BACKWARDS));
+        assert_eq!(accept_epoch(Some(5), 4, Some((4, 4))), Err(EPOCH_BACKWARDS));
+        // Without a clock: up by one at most; a new database takes what it is given.
+        assert_eq!(accept_epoch(Some(5), 5, None), Ok(5));
+        assert_eq!(accept_epoch(Some(5), 6, None), Ok(6));
+        assert_eq!(accept_epoch(Some(5), 7, None), Err(EPOCH_JUMP));
+        assert_eq!(accept_epoch(None, 7, None), Ok(7));
+        // With a clock: the clock's range decides, also after a long stop and on a new database.
+        assert_eq!(accept_epoch(Some(5), 9, Some((9, 9))), Ok(9));
+        assert_eq!(accept_epoch(Some(5), 6, Some((5, 5))), Err(EPOCH_CLOCK));
+        assert_eq!(accept_epoch(None, 400, Some((2, 3))), Err(EPOCH_CLOCK));
+        assert_eq!(accept_epoch(None, 3, Some((2, 3))), Ok(3));
+        // One bad answer far in the future prunes nothing.
+        let e = engine(&[0, 1]);
+        assert_eq!(e.adopt_epoch(0, Some((0, 0))), Ok(0));
+        let t = mint(&e, 0, &[1]);
+        let (_, c) = change_for(&e, 0, 2);
+        let plan = e.check_spend(&SpendEnvelope { tokens: t.clone(), change: c }, 0, 2).unwrap();
+        e.begin(&plan).unwrap();
+        assert_eq!(e.adopt_epoch(4000, Some((0, 0))), Err((EPOCH_CLOCK, Some(0))));
+        assert_eq!((e.db.epoch().unwrap(), e.db.floor()), (Some(0), 0));
+        assert_eq!(e.begin(&plan).unwrap_err().code, "token_spent");
+    }
+
+    /// Review L1. A key file copied to another epoch number used to load without complaint
+    /// and made every token valid once per epoch label.
+    #[test]
+    fn a_key_file_copied_to_another_epoch_is_refused() {
+        let json1 = key_json(0).replace("\"epoch\":0", "\"epoch\":1");
+        let mut keys = BTreeMap::new();
+        keys.insert(0, SecretKeySet::from_json(&key_json(0)).unwrap());
+        keys.insert(1, SecretKeySet::from_json(&json1).unwrap());
+        let err = Engine::new(keys, 3, 16, Db::open(":memory:").unwrap()).err().unwrap();
+        assert!(err.contains("same key"), "{err}");
+    }
+
+    #[test]
+    fn swap_returns_the_same_value_as_fresh_tokens() {
+        let e = engine(&[0, 1]);
+        let tokens = mint(&e, 0, &[3, 3, 1, 0]); // 19, far more than one top token
+        let (pend, change) = change_for(&e, 1, 19);
+        let env = SpendEnvelope { tokens: tokens.clone(), change };
+        let plan = e.check_swap(&env, 1).unwrap();
+        e.begin(&plan).unwrap();
+        let blob = e.settle(&plan, 0).unwrap();
+        let (charged, back) = unblind(&e, &pend, &blob);
+        assert_eq!((charged, total(&back)), (0, 19));
+        assert!(back.iter().all(|t| t.e == 1 && !tokens.iter().any(|old| old.s == t.s)));
+        // The old tokens are spent; the result can be fetched again like any change.
+        assert_eq!(e.begin(&plan).unwrap_err().code, "token_spent");
+        assert_eq!(e.recover(&env, |_| false).unwrap(), blob);
+        // A swap must ask for change under the current epoch.
+        let more = mint(&e, 0, &[1]);
+        let (_, old_change) = change_for(&e, 0, 2);
+        assert_eq!(e.check_swap(&SpendEnvelope { tokens: more, change: old_change }, 1).unwrap_err().code, "stale_epoch");
+    }
+
     #[test]
     fn payment_bounds() {
         let e = engine(&[0]);
@@ -545,6 +717,8 @@ mod tests {
         assert_eq!(e.redeem(&other, 0, credits, &wrong, 0).unwrap_err().code, "invalid_blinded");
         // Order from an epoch whose key has expired.
         assert_eq!(e.redeem(&other, 0, credits, &set_b, 3).unwrap_err().code, "epoch_expired");
+        // Order of a valid epoch whose key set this gateway has not loaded: not the buyer's fault.
+        assert_eq!(e.redeem(&other, 2, credits, &set_b, 2).unwrap_err().code, "unavailable");
         assert!(e.db.get_order(&other).unwrap().is_none());
     }
 }

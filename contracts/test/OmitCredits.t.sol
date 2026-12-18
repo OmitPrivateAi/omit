@@ -17,16 +17,18 @@ contract OmitCreditsTest is Test {
     address buyer = makeAddr("buyer");
     bytes32 constant KEY0 = keccak256("epoch-0-public-key");
 
+    bytes32 constant PRICES = keccak256("price-table");
+
     uint32 constant RATE0 = 14;
 
     event Bought(bytes32 indexed orderId, uint8 size, uint256 indexed epoch, uint32 topTokens, uint256 week);
-    event RatePosted(uint256 indexed week, uint32 topTokensPerSmall);
+    event RatePosted(uint256 indexed week, uint32 topTokensPerSmall, bytes32 priceTableHash);
 
     function setUp() public {
         credits = new OmitCredits(treasury, issuer);
         vm.startPrank(issuer);
         credits.postKey(0, KEY0);
-        credits.postRate(0, RATE0);
+        credits.postRate(0, RATE0, PRICES);
         vm.stopPrank();
         vm.deal(buyer, 1000 ether);
     }
@@ -43,7 +45,7 @@ contract OmitCreditsTest is Test {
             vm.expectEmit(true, true, false, true);
             emit Bought(id, i + 1, 0, RATE0 * mult[i], 0);
             vm.prank(buyer);
-            credits.buy{value: sizes[i]}(id);
+            credits.buy{value: sizes[i]}(id, 0);
             assertTrue(credits.ordered(id));
         }
         assertEq(address(credits).balance, 0.31 ether);
@@ -52,7 +54,7 @@ contract OmitCreditsTest is Test {
     function test_wrongAmountReverts() public {
         vm.prank(buyer);
         vm.expectRevert(OmitCredits.WrongAmount.selector);
-        credits.buy{value: 0.02 ether}(_order("a"));
+        credits.buy{value: 0.02 ether}(_order("a"), 0);
     }
 
     function testFuzz_onlyExactSizes(uint256 amount) public {
@@ -60,31 +62,31 @@ contract OmitCreditsTest is Test {
         vm.assume(amount != 0.01 ether && amount != 0.05 ether && amount != 0.25 ether);
         vm.prank(buyer);
         vm.expectRevert(OmitCredits.WrongAmount.selector);
-        credits.buy{value: amount}(_order("f"));
+        credits.buy{value: amount}(_order("f"), 0);
     }
 
     function test_orderIdOnce() public {
         bytes32 id = _order("once");
         vm.prank(buyer);
-        credits.buy{value: 0.01 ether}(id);
+        credits.buy{value: 0.01 ether}(id, 0);
         vm.prank(buyer);
         vm.expectRevert(OmitCredits.OrderUsed.selector);
-        credits.buy{value: 0.01 ether}(id);
+        credits.buy{value: 0.01 ether}(id, 0);
     }
 
     function test_noKeyNoSale() public {
         vm.prank(issuer);
-        credits.postRate(4, RATE0);
+        credits.postRate(4, RATE0, PRICES);
         vm.warp(block.timestamp + 30 days); // epoch 1 (week 4, rate posted), no key posted
         vm.prank(buyer);
         vm.expectRevert(OmitCredits.NoKeyForEpoch.selector);
-        credits.buy{value: 0.01 ether}(_order("k"));
+        credits.buy{value: 0.01 ether}(_order("k"), 0);
     }
 
     function test_futureKeyThenBuyInThatEpoch() public {
         vm.startPrank(issuer);
         credits.postKey(1, keccak256("k1"));
-        credits.postRate(4, 15);
+        credits.postRate(4, 15, PRICES);
         vm.stopPrank();
         vm.warp(block.timestamp + 30 days);
         assertEq(credits.currentEpoch(), 1);
@@ -93,7 +95,7 @@ contract OmitCreditsTest is Test {
         vm.expectEmit(true, true, false, true);
         emit Bought(id, 1, 1, 15, 4);
         vm.prank(buyer);
-        credits.buy{value: 0.01 ether}(id);
+        credits.buy{value: 0.01 ether}(id, 0);
     }
 
     function test_keyIsWriteOnce() public {
@@ -121,7 +123,7 @@ contract OmitCreditsTest is Test {
 
     function test_sweepToTreasury() public {
         vm.prank(buyer);
-        credits.buy{value: 0.25 ether}(_order("s"));
+        credits.buy{value: 0.25 ether}(_order("s"), 0);
         credits.sweep();
         assertEq(treasury.balance, 0.25 ether);
         assertEq(address(credits).balance, 0);
@@ -131,10 +133,10 @@ contract OmitCreditsTest is Test {
         OmitCredits c = new OmitCredits(payable(address(new RejectingTreasury())), issuer);
         vm.startPrank(issuer);
         c.postKey(0, KEY0);
-        c.postRate(0, RATE0);
+        c.postRate(0, RATE0, PRICES);
         vm.stopPrank();
         vm.prank(buyer);
-        c.buy{value: 0.01 ether}(_order("r"));
+        c.buy{value: 0.01 ether}(_order("r"), 0);
         vm.expectRevert(OmitCredits.SweepFailed.selector);
         c.sweep();
     }
@@ -173,21 +175,88 @@ contract OmitCreditsTest is Test {
 
     function test_postRateEmitsAndStores() public {
         vm.expectEmit(true, false, false, true);
-        emit RatePosted(3, 21);
+        emit RatePosted(3, 21, PRICES);
         vm.prank(issuer);
-        credits.postRate(3, 21);
+        credits.postRate(3, 21, PRICES);
         assertEq(credits.weekRate(3), 21);
+        assertEq(credits.weekPrices(3), PRICES);
+        assertEq(credits.weekPrices(4), bytes32(0));
+    }
+
+    function test_priceTableHashIsRequiredAndWriteOnce() public {
+        vm.startPrank(issuer);
+        vm.expectRevert(OmitCredits.EmptyPrices.selector);
+        credits.postRate(1, 14, bytes32(0));
+        credits.postRate(1, 14, PRICES);
+        vm.expectRevert(OmitCredits.RateAlreadyPosted.selector);
+        credits.postRate(1, 14, keccak256("other-table"));
+        vm.stopPrank();
+        assertEq(credits.weekPrices(0), PRICES);
+        assertEq(credits.weekPrices(1), PRICES);
+    }
+
+    // ---- minimum amount (review M7) ----
+
+    // The buyer signs in week 0 expecting rate 14 (350 tokens for 0.25 ETH). The payment is mined in week 1,
+    // whose rate the issuer posts only after seeing it pending. Without a minimum this bought 25 tokens.
+    function test_minTopTokens_rateSetAfterSigningCannotGiveLess() public {
+        bytes32 id = _order("late");
+        vm.warp(block.timestamp + 7 days);
+        vm.prank(issuer);
+        credits.postRate(1, 1, PRICES);
+        vm.prank(buyer);
+        vm.expectRevert(OmitCredits.BelowMinimum.selector);
+        credits.buy{value: 0.25 ether}(id, 350);
+        assertFalse(credits.ordered(id));
+        assertEq(address(credits).balance, 0);
+        assertEq(buyer.balance, 1000 ether);
+    }
+
+    function test_minTopTokens_exactAndBetterRatePass() public {
+        vm.prank(issuer);
+        credits.postRate(1, 15, PRICES);
+        bytes32 a = _order("exact");
+        vm.expectEmit(true, true, false, true);
+        emit Bought(a, 2, 0, 70, 0);
+        vm.prank(buyer);
+        credits.buy{value: 0.05 ether}(a, 70);
+        vm.prank(buyer);
+        vm.expectRevert(OmitCredits.BelowMinimum.selector);
+        credits.buy{value: 0.05 ether}(_order("one-more"), 71);
+        // Mined a week later at a better rate: the buyer gets more, never less.
+        vm.warp(block.timestamp + 7 days);
+        bytes32 b = _order("better");
+        vm.expectEmit(true, true, false, true);
+        emit Bought(b, 2, 0, 75, 1);
+        vm.prank(buyer);
+        credits.buy{value: 0.05 ether}(b, 70);
+    }
+
+    function testFuzz_minTopTokens(uint32 rate, uint32 min, uint8 sizeIdx) public {
+        rate = uint32(bound(rate, 1, 160));
+        sizeIdx = uint8(bound(sizeIdx, 0, 2));
+        uint256[3] memory sizes = [credits.SMALL(), credits.MEDIUM(), credits.LARGE()];
+        uint32[3] memory mult = [uint32(1), 5, 25];
+        vm.prank(issuer);
+        credits.postRate(1, rate, PRICES);
+        vm.warp(block.timestamp + 7 days);
+        bytes32 id = keccak256(abi.encode(rate, min, sizeIdx));
+        uint32 gets = rate * mult[sizeIdx];
+        vm.prank(buyer);
+        if (min > gets) vm.expectRevert(OmitCredits.BelowMinimum.selector);
+        credits.buy{value: sizes[sizeIdx]}(id, min);
+        assertEq(credits.ordered(id), min <= gets);
     }
 
     function test_rateIsWriteOnce() public {
         vm.startPrank(issuer);
         vm.expectRevert(OmitCredits.RateAlreadyPosted.selector);
-        credits.postRate(0, 15);
+        credits.postRate(0, 15, PRICES);
         vm.expectRevert(OmitCredits.RateAlreadyPosted.selector);
-        credits.postRate(0, RATE0); // the same value again is refused too
-        credits.postRate(1, 20);
+        credits.postRate(0, RATE0, PRICES); // the same value again is refused too
+        credits.postRate(1, 20, PRICES);
         vm.expectRevert(OmitCredits.RateAlreadyPosted.selector);
-        credits.postRate(1, 19);
+        credits.postRate(1, 19, PRICES);
         vm.stopPrank();
         assertEq(credits.weekRate(0), RATE0);
         assertEq(credits.weekRate(1), 20);
@@ -196,10 +265,10 @@ contract OmitCreditsTest is Test {
     function test_onlyIssuerPostsRates() public {
         vm.prank(buyer);
         vm.expectRevert(OmitCredits.NotIssuer.selector);
-        credits.postRate(1, 14);
+        credits.postRate(1, 14, PRICES);
         vm.prank(treasury);
         vm.expectRevert(OmitCredits.NotIssuer.selector);
-        credits.postRate(1, 14);
+        credits.postRate(1, 14, PRICES);
         assertEq(credits.weekRate(1), 0);
     }
 
@@ -208,24 +277,24 @@ contract OmitCreditsTest is Test {
         assertEq(credits.currentWeek(), 2);
         vm.startPrank(issuer);
         vm.expectRevert(OmitCredits.WeekInPast.selector);
-        credits.postRate(1, 14);
-        credits.postRate(2, 14); // the current week is allowed (late post)
-        credits.postRate(9, 14); // and any future week
+        credits.postRate(1, 14, PRICES);
+        credits.postRate(2, 14, PRICES); // the current week is allowed (late post)
+        credits.postRate(9, 14, PRICES); // and any future week
         vm.stopPrank();
     }
 
     function test_rateBounds() public {
         vm.startPrank(issuer);
         vm.expectRevert(OmitCredits.ZeroRate.selector);
-        credits.postRate(1, 0);
+        credits.postRate(1, 0, PRICES);
         vm.expectRevert(OmitCredits.RateTooHigh.selector);
-        credits.postRate(1, 161);
+        credits.postRate(1, 161, PRICES);
         vm.expectRevert(OmitCredits.RateTooHigh.selector);
-        credits.postRate(1, 1400); // the ETH price posted by mistake in place of the rate
+        credits.postRate(1, 1400, PRICES); // the ETH price posted by mistake in place of the rate
         vm.expectRevert(OmitCredits.RateTooHigh.selector);
-        credits.postRate(1, type(uint32).max);
-        credits.postRate(1, 160);
-        credits.postRate(2, 1);
+        credits.postRate(1, type(uint32).max, PRICES);
+        credits.postRate(1, 160, PRICES);
+        credits.postRate(2, 1, PRICES);
         vm.stopPrank();
         assertEq(credits.weekRate(1), 160);
     }
@@ -237,22 +306,22 @@ contract OmitCreditsTest is Test {
         bytes32 id = _order("norate");
         vm.prank(buyer);
         vm.expectRevert(OmitCredits.NoRateForWeek.selector);
-        credits.buy{value: 0.01 ether}(id);
+        credits.buy{value: 0.01 ether}(id, 0);
         assertFalse(credits.ordered(id));
         assertEq(address(credits).balance, 0);
         // A late post for the running week opens buying again; the order id is still free.
         vm.prank(issuer);
-        credits.postRate(1, 13);
+        credits.postRate(1, 13, PRICES);
         vm.expectEmit(true, true, false, true);
         emit Bought(id, 1, 0, 13, 1);
         vm.prank(buyer);
-        credits.buy{value: 0.01 ether}(id);
+        credits.buy{value: 0.01 ether}(id, 0);
     }
 
     function test_eventValuesAcrossWeekBoundary() public {
         uint256 start = block.timestamp;
         vm.prank(issuer);
-        credits.postRate(1, 17);
+        credits.postRate(1, 17, PRICES);
         uint256[3] memory sizes = [credits.SMALL(), credits.MEDIUM(), credits.LARGE()];
         uint32[3] memory mult = [uint32(1), 5, 25];
 
@@ -264,7 +333,7 @@ contract OmitCreditsTest is Test {
             vm.expectEmit(true, true, false, true);
             emit Bought(id, i + 1, 0, RATE0 * mult[i], 0);
             vm.prank(buyer);
-            credits.buy{value: sizes[i]}(id);
+            credits.buy{value: sizes[i]}(id, 0);
         }
         // First second of week 1: the new rate. 17, 85, 425 top tokens.
         vm.warp(start + 7 days);
@@ -274,24 +343,24 @@ contract OmitCreditsTest is Test {
             vm.expectEmit(true, true, false, true);
             emit Bought(id, i + 1, 0, 17 * mult[i], 1);
             vm.prank(buyer);
-            credits.buy{value: sizes[i]}(id);
+            credits.buy{value: sizes[i]}(id, 0);
         }
         // Week 2 has no rate: closed.
         vm.warp(start + 14 days);
         vm.prank(buyer);
         vm.expectRevert(OmitCredits.NoRateForWeek.selector);
-        credits.buy{value: 0.01 ether}(_order("w2"));
+        credits.buy{value: 0.01 ether}(_order("w2"), 0);
     }
 
     function test_maxRateLargeOrder() public {
         vm.prank(issuer);
-        credits.postRate(1, 160);
+        credits.postRate(1, 160, PRICES);
         vm.warp(block.timestamp + 7 days);
         bytes32 id = _order("max");
         vm.expectEmit(true, true, false, true);
         emit Bought(id, 3, 0, 4000, 1);
         vm.prank(buyer);
-        credits.buy{value: 0.25 ether}(id);
+        credits.buy{value: 0.25 ether}(id, 0);
     }
 
     function testFuzz_rateAndWeek(uint32 rate, uint256 week, uint256 offset, uint8 sizeIdx) public {
@@ -303,7 +372,7 @@ contract OmitCreditsTest is Test {
         uint32[3] memory mult = [uint32(1), 5, 25];
         vm.startPrank(issuer);
         credits.postKey(1, keccak256("k1"));
-        credits.postRate(week, rate);
+        credits.postRate(week, rate, PRICES);
         vm.stopPrank();
         uint256 t = credits.genesis() + week * 7 days + offset;
         vm.warp(t);
@@ -313,13 +382,13 @@ contract OmitCreditsTest is Test {
         vm.expectEmit(true, true, false, true);
         emit Bought(id, sizeIdx + 1, epoch, rate * mult[sizeIdx], week);
         vm.prank(buyer);
-        credits.buy{value: sizes[sizeIdx]}(id);
+        credits.buy{value: sizes[sizeIdx]}(id, 0);
         // Every other week without a rate stays closed.
         vm.warp(credits.genesis() + (week + 1) * 7 days);
         if (credits.epochKey(credits.currentEpoch()) != bytes32(0)) {
             vm.prank(buyer);
             vm.expectRevert(OmitCredits.NoRateForWeek.selector);
-            credits.buy{value: 0.01 ether}(keccak256(abi.encode(id)));
+            credits.buy{value: 0.01 ether}(keccak256(abi.encode(id)), 0);
         }
     }
 
@@ -337,12 +406,12 @@ contract OmitCreditsTest is Test {
         } else if (week == 0) {
             vm.expectRevert(OmitCredits.RateAlreadyPosted.selector);
         }
-        credits.postRate(week, rate);
+        credits.postRate(week, rate, PRICES);
         if (rate != 0 && rate <= 160 && week >= nowWeek && week != 0) {
             assertEq(credits.weekRate(week), rate);
             vm.prank(issuer);
             vm.expectRevert(OmitCredits.RateAlreadyPosted.selector);
-            credits.postRate(week, rate == 160 ? 159 : rate + 1);
+            credits.postRate(week, rate == 160 ? 159 : rate + 1, PRICES);
         }
     }
 }

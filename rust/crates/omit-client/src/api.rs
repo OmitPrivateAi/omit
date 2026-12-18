@@ -33,6 +33,38 @@ impl Net {
     }
 }
 
+pub fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+/// True if `url` is a plain `http://` address on this machine. The host is taken from the
+/// parsed URL, so `http://localhost:80@remote.example/` (host `remote.example`) does not pass.
+pub fn is_loopback_url(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| u.scheme() == "http" && u.host_str().is_some_and(is_loopback_host))
+}
+
+/// Refuses an address whose traffic somebody on the way could read or change. Accepted:
+/// `https://` anywhere, `http://` to an onion service (Tor encrypts and authenticates it end
+/// to end) and `http://` to this machine. Plain `http://` to anything else would let a Tor
+/// exit node read prompts, take tokens and order secrets, or forge chain answers; it needs
+/// `allow_insecure` and prints a warning.
+pub fn check_transport(url: &str, what: &str, allow_insecure: bool) -> Result<()> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| Error(format!("the {what} address is not a valid URL")))?;
+    let host = parsed.host_str().unwrap_or("");
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if host.ends_with(".onion") || is_loopback_host(host) => Ok(()),
+        "http" if allow_insecure => {
+            eprintln!("warning: the {what} address is plain http: anyone between you and it (a Tor exit node included) can read and change the traffic");
+            Ok(())
+        }
+        "http" => err(format!(
+            "the {what} address is plain http to a host that is neither an onion service nor this machine; use https or an onion address (or pass --insecure-transport to accept the risk)"
+        )),
+        _ => err(format!("the {what} address must start with https:// or http://")),
+    }
+}
+
 /// Failure of a gateway call.
 #[derive(Debug)]
 pub enum CallError {
@@ -141,6 +173,37 @@ pub async fn fetch_models(http: &reqwest::Client, gateway: &str) -> Result<(BTre
     Ok((prices, v))
 }
 
+/// How many weeks back the client looks for the price table hash when the running week has
+/// no post of its own (buying is paused in such a week, spending is not).
+pub const PRICE_LOOKBACK_WEEKS: u64 = 12;
+
+/// Checks a price table served by the gateway against the hash the issuer committed on-chain:
+/// the hash posted for the running week, or for the latest earlier week that has one. A table
+/// that does not match could be one made for this session alone, which would mark every
+/// payment of the session, so it is refused.
+pub async fn verify_prices(rpc: &Rpc, contract: &str, prices: &BTreeMap<String, ModelPrice>) -> Result<u64> {
+    let own = omit_core::chat::price_table_hash(prices);
+    let current = rpc.current_week(contract).await?;
+    let mut week = current;
+    loop {
+        let posted = rpc.week_prices(contract, week).await?;
+        if posted == own {
+            return Ok(current);
+        }
+        if posted != [0u8; 32] {
+            return err(format!(
+                "PRICE TABLE MISMATCH: the gateway serves a table with hash {} but the contract has {} for week {week}. Not using this table.",
+                hex0x(&own),
+                hex0x(&posted)
+            ));
+        }
+        if week == 0 || current - week >= PRICE_LOOKBACK_WEEKS {
+            return err("no price table hash is posted on-chain for this or any recent week; the gateway's prices cannot be checked");
+        }
+        week -= 1;
+    }
+}
+
 /// Fresh blinded messages for the canonical split of `credits` (the amount in the order's
 /// on-chain `Bought` event).
 pub fn build_redeem(set: &PublicKeySet, credits: u64) -> Result<Vec<Pending>> {
@@ -219,11 +282,12 @@ pub fn select_tokens(tokens: &mut Vec<Token>, need: u64, max_count: usize, usabl
     Some(out)
 }
 
-/// Builds the spend for `tokens`: blinded change slots under the current epoch's keys.
-pub fn build_spend(set: &PublicKeySet, tokens: Vec<Token>) -> Result<PendingSpend> {
+/// Builds the spend for `tokens`: blinded change slots under the current epoch's keys. `need`
+/// is the most the spend may be charged (the request's maximum cost; 0 for a swap).
+pub fn build_spend(set: &PublicKeySet, tokens: Vec<Token>, need: u64) -> Result<PendingSpend> {
     let paid: u64 = tokens.iter().map(Token::value).sum();
     let change = change_shape(paid, set.top()).iter().map(|d| blind_new(set.key(*d)?, set.epoch, *d)).collect::<Result<Vec<_>>>()?;
-    Ok(PendingSpend { tokens, change_epoch: set.epoch, change })
+    Ok(PendingSpend { tokens, change_epoch: set.epoch, change, need: Some(need) })
 }
 
 /// The `omit` object attached to a chat request.
@@ -234,9 +298,15 @@ pub fn envelope(spend: &PendingSpend) -> Value {
     })
 }
 
+/// Text every overcharge error starts with, so callers can tell it from other bad change.
+pub const OVERCHARGED: &str = "gateway overcharged this spend";
+
 /// Unblinds the change of a settled spend. Returns (credits charged, change tokens) and checks
-/// that the gateway returned exactly what it says it owes.
-pub fn apply_change(set: &PublicKeySet, spend: &PendingSpend, omit: &Value) -> Result<(u64, Vec<Token>)> {
+/// that the gateway returned exactly what it says it owes, and that it charged no more than
+/// `max_charge`, the most the request could cost by the client's own calculation. The
+/// gateway's word is not taken for it. `None` skips that check (spends recorded before the
+/// limit was stored, or a user who chose to accept an overcharge).
+pub fn apply_change(set: &PublicKeySet, spend: &PendingSpend, omit: &Value, max_charge: Option<u64>) -> Result<(u64, Vec<Token>)> {
     let bad = || Error("change from the gateway is malformed".into());
     let slots = omit["change"].as_array().ok_or_else(bad)?;
     let charged = omit["charged"].as_u64().ok_or_else(bad)?;
@@ -253,6 +323,9 @@ pub fn apply_change(set: &PublicKeySet, spend: &PendingSpend, omit: &Value) -> R
     let got: u64 = out.iter().map(Token::value).sum();
     if charged > paid || got != paid - charged {
         return err(format!("gateway short-changed this spend: paid {paid}, charged {charged}, returned {got}"));
+    }
+    if let Some(max) = max_charge.filter(|max| charged > *max) {
+        return err(format!("{OVERCHARGED}: it could cost at most {max} credits, the gateway charged {charged}"));
     }
     Ok((charged, out))
 }
@@ -278,6 +351,32 @@ mod tests {
             assert!(paid - need < smallest, "a picked token was redundant");
             assert_eq!(wallet.iter().map(Token::value).sum::<u64>() + paid, total);
         }
+    }
+
+    #[test]
+    fn transport_rules() {
+        let ok = |u: &str| check_transport(u, "gateway", false).is_ok();
+        assert!(ok("https://gateway.example"));
+        assert!(ok("http://pnvb6joz55wnv5qmdf2mnhrjjw3u3mueqpfbgxnbcaqs2bnif33c3qid.onion"));
+        assert!(ok("http://127.0.0.1:8402"));
+        assert!(ok("http://localhost:8545/"));
+        assert!(ok("http://[::1]:8545"));
+        // Plain http to anything else: an exit node could read the order secret and the prompts.
+        assert!(!ok("http://gateway.example"));
+        assert!(!ok("http://127.0.0.1@gateway.example"));
+        assert!(!ok("http://x.onion.example"));
+        assert!(!ok("ftp://gateway.example"));
+        assert!(!ok("gateway.example"));
+        assert!(check_transport("http://gateway.example", "gateway", true).is_ok());
+        assert!(check_transport("ftp://gateway.example", "gateway", true).is_err());
+        // The rewriter address must be this machine by its parsed host, not by its first characters.
+        assert!(is_loopback_url("http://127.0.0.1:11434/v1"));
+        assert!(is_loopback_url("http://localhost:8080"));
+        assert!(is_loopback_url("http://[::1]:1234/v1"));
+        assert!(!is_loopback_url("http://localhost:80@remote.example/v1"));
+        assert!(!is_loopback_url("http://127.0.0.1.evil.example/v1"));
+        assert!(!is_loopback_url("https://api.example.com/v1"));
+        assert!(!is_loopback_url("http://localhost.example.com"));
     }
 
     #[test]

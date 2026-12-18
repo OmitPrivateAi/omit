@@ -1,7 +1,7 @@
 # Omit credits and prices
 
-Status: margin 5% (operating costs only), all priced Engy models, and the ETH price behind the credit amounts is set
-once a week and committed on-chain.
+Status: operator decisions of 2026-12-18 applied: margin 5%, all Engy models, and the ETH price behind the credit
+amounts is set once a week and committed on-chain together with the hash of the model price table.
 
 ## Unit
 
@@ -21,8 +21,9 @@ What a deposit buys is fixed by the contract, not by the gateway.
 
 - Weeks are 7 days long and are counted from the contract's `genesis`, like the 30-day key epochs
   (`currentWeek() = (block.timestamp - genesis) / 7 days`).
-- For each week the issuer posts one number with `postRate(week, topTokensPerSmall)`: how many top tokens (1 USD of
-  usage each) a SMALL deposit of 0.01 ETH buys in that week. MEDIUM (0.05 ETH) buys 5 times as many, LARGE (0.25 ETH)
+- For each week the issuer posts one number with `postRate(week, topTokensPerSmall, priceTableHash)`: how many top
+  tokens (1 USD of usage each) a SMALL deposit of 0.01 ETH buys in that week. The third argument commits the model
+  price table of that week (see "Price per model"). MEDIUM (0.05 ETH) buys 5 times as many, LARGE (0.25 ETH)
   25 times as many.
 - The rate is `floor(0.01 x ETH price in USD)`. At a reference price of 1430.92 USD the rate is 14.
 - A rate is write-once, cannot be zero, cannot be for a past week and cannot exceed `MAX_RATE = 160` (ETH at
@@ -49,9 +50,11 @@ Example for a week with rate 14 (ETH reference 1400 to 1499.99 USD):
 | large  | 0.25 ETH | 350 x 2^20      | 367,001,600   | 350 USD     |
 
 Which week applies: the week of the block the payment is mined in. A payment sent just before a week ends can be
-mined in the next week and is then credited at the next week's rate (or reverts if that week has no rate yet).
-`omit wallet buy` reads the rate from the chain, shows what the order will get, and warns when the week ends within
-one hour.
+mined in the next week and is then credited at the next week's rate, or reverts if that week has no rate yet or if
+its rate gives less than the minimum in the payment. The minimum is the second argument of `buy`; `omit wallet buy`
+sets it to the amount it shows, so nobody is credited at a rate that was posted after they signed and is lower
+than what they saw. `omit wallet buy` reads the rate from the chain, shows what the order will get, and warns when
+the week ends within one hour.
 
 The weekly routine for the operator, and what happens when a week is missed, is in `operations.md`.
 
@@ -63,6 +66,12 @@ MARGIN = 5% (500 basis points), purely for operating costs (server, RPC, failed-
 user's favour on refunds). There is no profit margin. ETH price movement within a week is carried by the operator. Implemented as `omit_core::chat::price_per_1k`; a unit
 test (`example_config_matches_price_formula`) checks that `rust/gateway.example.json` equals this formula applied to
 `rust/engy-prices.json`.
+
+The price table is committed on-chain. Every weekly post carries `priceTableHash`, the keccak256 hash of the table
+the gateway serves in that week (encoding in `protocol.md`), and the client refuses any table from the gateway whose
+hash is not the committed one. The gateway therefore cannot serve one session its own slightly different prices to
+recognise that session's payments. The cost: prices can change only from one week to the next, and a change in the
+provider's list prices within a week is carried by the operator.
 
 Engy list prices were read from https://engy.ai/pricing on 2026-12-18 (USD per 1M tokens):
 
@@ -82,7 +91,7 @@ Engy list prices were read from https://engy.ai/pricing on 2026-12-18 (USD per 1
 | `glm-5.2` | 0.68 | 1.50 | 749 | 1652 | 0.7143 | 1.5755 |
 
 Model ids are the ones Engy's `GET /v1/models` returns. The pricing page prints the row of
-`deepseek-v4.1-flash-1017` without the last hyphen ("deepseek-v4.1-flash1017"); the first example config copied that
+`deepseek-v4.1-flash-1017` without the last hyphen ("deepseek-v4.1-flash1017"); an early example config copied that
 spelling, which the API does not know. Fixed 2026-12-18.
 
 Not offered:
@@ -120,13 +129,17 @@ A token is at least one byte, so `input_bound` is a safe ceiling on prompt token
 is at most 8192 (protocol constant) and defaults to 1024. The difference between what was paid and the real cost
 comes back as change in the same response.
 
-Example: `glm-5.3`, a 2,000 byte request, `max_tokens` 1024.
-max_cost = ceil((2096 * 1234 + 1024 * 3876) / 1000) = 6,556 credits (0.0063 USD). If the provider reports 480 prompt
-and 300 completion tokens, cost = ceil((480 * 1234 + 300 * 3876) / 1000) = 1,756 credits (0.0017 USD) and 4,800
-credits come back (when paid with exactly 6,556; when paid with one 1 USD token, 1,046,820 come back).
+Example: `glm-5.3` (1079 and 3392 credits per 1k), a 2,000 byte request, `max_tokens` 1024.
+max_cost = ceil((2096 * 1079 + 1024 * 3392) / 1000) = 5,735 credits (0.0055 USD). If the provider reports 480 prompt
+and 300 completion tokens, cost = ceil((480 * 1079 + 300 * 3392) / 1000) = 1,536 credits (0.0015 USD) and 4,199
+credits come back (when paid with exactly 5,735; when paid with one 1 USD token, 1,047,040 come back).
+
+The client works out max_cost itself from the verified price table and refuses change that says more was charged.
 
 If the provider reports no usage (a cut stream), the gateway bills an estimate of one token per three bytes of
-prompt bound and of generated text, capped at max_cost; if nothing was generated it bills nothing.
+prompt bound and of generated text, capped at max_cost. Once the provider has accepted a request the charge is
+never zero: an answer that is cut off, unreadable or timed out is charged the estimate of the input alone. Only a
+request the provider refused or that never reached it is refunded in full.
 
 ## Validity
 

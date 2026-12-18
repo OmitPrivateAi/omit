@@ -5,12 +5,20 @@
 //! as a transaction with primary keys, fsynced (synchronous=FULL), with no index to rebuild at
 //! start. Tables are WITHOUT ROWID so rows are kept in key order (random bytes), not in
 //! insertion order, and no table has a timestamp column.
+//!
+//! The `meta` table holds two numbers that only ever go up: the highest epoch the gateway has
+//! adopted, and the floor below which rows have been pruned. Whatever a chain node reports
+//! later, nothing of an epoch below the floor is accepted again, so pruning can never make a
+//! spent token or a redeemed order good again.
 
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 pub struct Db {
     conn: Mutex<Connection>,
+    /// Copy of the stored floor, so the hot path does not query for it.
+    floor: AtomicU64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -48,7 +56,21 @@ CREATE TABLE IF NOT EXISTS spent(
 CREATE TABLE IF NOT EXISTS spends(
   spend_id BLOB PRIMARY KEY, change_hash BLOB NOT NULL, paid INTEGER NOT NULL, epoch INTEGER NOT NULL, result BLOB
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID;
 ";
+
+const META_EPOCH: &str = "epoch";
+const META_FLOOR: &str = "floor";
+
+fn meta(c: &Connection, k: &str) -> Result<Option<u64>, DbError> {
+    Ok(c.query_row("SELECT v FROM meta WHERE k = ?1", params![k], |r| r.get::<_, i64>(0)).optional()?.map(|v| v as u64))
+}
+
+/// Raises a meta value to at least `v` and returns what is stored afterwards. Never lowers it.
+fn raise_meta(c: &Connection, k: &str, v: u64) -> Result<u64, DbError> {
+    c.execute("INSERT INTO meta(k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = MAX(v, excluded.v)", params![k, v as i64])?;
+    Ok(meta(c, k)?.unwrap_or(v))
+}
 
 impl Db {
     pub fn open(path: &str) -> Result<Self, DbError> {
@@ -57,7 +79,23 @@ impl Db {
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "secure_delete", "ON")?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn: Mutex::new(conn) })
+        let floor = meta(&conn, META_FLOOR)?.unwrap_or(0);
+        Ok(Self { conn: Mutex::new(conn), floor: AtomicU64::new(floor) })
+    }
+
+    /// Highest epoch ever adopted (None on a new database).
+    pub fn epoch(&self) -> Result<Option<u64>, DbError> {
+        meta(&self.lock(), META_EPOCH)
+    }
+
+    /// Records `epoch` as adopted. The stored value never decreases; returns the stored value.
+    pub fn advance_epoch(&self, epoch: u64) -> Result<u64, DbError> {
+        raise_meta(&self.lock(), META_EPOCH, epoch)
+    }
+
+    /// Epochs below this were pruned (or declared expired) and are never accepted again.
+    pub fn floor(&self) -> u64 {
+        self.floor.load(Ordering::SeqCst)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -134,15 +172,20 @@ impl Db {
         Ok(row)
     }
 
-    /// Drops rows that can no longer matter: serials and orders of expired key epochs, and
-    /// spend records older than the recovery window. `oldest_valid` is the oldest epoch whose
-    /// tokens are still accepted.
+    /// Declares every epoch below `oldest_valid` expired for good and drops rows that can no
+    /// longer matter. The floor is raised first, in the same transaction, and never goes down:
+    /// tokens and orders below it are refused from then on whatever epoch is reported later.
+    /// Rows are kept one epoch longer than the floor needs, as a second line of defence.
     pub fn prune(&self, oldest_valid: u64) -> Result<usize, DbError> {
-        let c = self.lock();
-        let e = oldest_valid as i64;
-        let mut n = c.execute("DELETE FROM spent WHERE epoch < ?1", params![e])?;
-        n += c.execute("DELETE FROM spends WHERE epoch < ?1", params![e])?;
-        n += c.execute("DELETE FROM orders WHERE epoch < ?1", params![e])?;
+        let mut c = self.lock();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let floor = raise_meta(&tx, META_FLOOR, oldest_valid)?;
+        let e = floor.saturating_sub(1) as i64;
+        let mut n = tx.execute("DELETE FROM spent WHERE epoch < ?1", params![e])?;
+        n += tx.execute("DELETE FROM spends WHERE epoch < ?1", params![e])?;
+        n += tx.execute("DELETE FROM orders WHERE epoch < ?1", params![e])?;
+        tx.commit()?;
+        self.floor.store(floor, Ordering::SeqCst);
         Ok(n)
     }
 }
@@ -198,11 +241,27 @@ mod tests {
         db.begin_spend(&[2; 32], &[(3, 0, [1; 32])], &[0; 32], 1, 3).unwrap();
         db.insert_order(&[1; 32], &[0; 32], 0, b"").unwrap();
         db.insert_order(&[2; 32], &[0; 32], 3, b"").unwrap();
-        assert_eq!(db.prune(1).unwrap(), 3);
+        // Rows of the epoch just below the floor are kept one epoch longer.
+        assert_eq!(db.prune(1).unwrap(), 0);
+        assert_eq!(db.floor(), 1);
+        assert_eq!(db.prune(2).unwrap(), 3);
         assert!(db.get_spend(&[1; 32]).unwrap().is_none());
         assert!(db.get_spend(&[2; 32]).unwrap().is_some());
         assert!(db.get_order(&[2; 32]).unwrap().is_some());
         assert_eq!(db.begin_spend(&[3; 32], &[(3, 0, [1; 32])], &[0; 32], 1, 3), Err(DbError::Conflict));
+    }
+
+    #[test]
+    fn epoch_and_floor_only_go_up() {
+        let db = Db::open(":memory:").unwrap();
+        assert_eq!(db.epoch().unwrap(), None);
+        assert_eq!(db.advance_epoch(4).unwrap(), 4);
+        assert_eq!(db.advance_epoch(2).unwrap(), 4, "a lower epoch is not stored");
+        assert_eq!(db.epoch().unwrap(), Some(4));
+        assert_eq!(db.floor(), 0);
+        db.prune(3).unwrap();
+        db.prune(1).unwrap();
+        assert_eq!(db.floor(), 3, "the floor never goes down");
     }
 
     #[test]
@@ -214,8 +273,11 @@ mod tests {
         {
             let db = Db::open(p).unwrap();
             db.begin_spend(&[1; 32], &[(0, 0, [1; 32])], &[0; 32], 1, 0).unwrap();
+            db.advance_epoch(1).unwrap();
+            db.prune(1).unwrap();
         }
         let db = Db::open(p).unwrap();
+        assert_eq!((db.epoch().unwrap(), db.floor()), (Some(1), 1));
         assert_eq!(db.begin_spend(&[2; 32], &[(0, 0, [1; 32])], &[0; 32], 1, 0), Err(DbError::Conflict));
         // The interrupted spend is still open, so its owner can claim a refund.
         assert!(db.get_spend(&[1; 32]).unwrap().unwrap().result.is_none());

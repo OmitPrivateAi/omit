@@ -34,7 +34,10 @@ async fn chat(State(seen): State<Shared>, headers: HeaderMap, Json(body): Json<V
     let first = body["messages"][0]["content"].as_str().unwrap_or("");
     if first.starts_with("Rewrite the user's text") {
         seen.lock().unwrap().rewrites += 1;
-        return json_resp(200, json!({"choices": [{"index": 0, "message": {"role": "assistant", "content": "What is the capital of France?"}}]}));
+        // Two fixed rewrites, so a test can tell which original text each one came from.
+        let text = body["messages"][1]["content"].as_str().unwrap_or("");
+        let out = if text.contains("spain") { "What is the capital of Spain?" } else { "What is the capital of France?" };
+        return json_resp(200, json!({"choices": [{"index": 0, "message": {"role": "assistant", "content": out}}]}));
     }
     {
         let mut s = seen.lock().unwrap();
@@ -46,6 +49,14 @@ async fn chat(State(seen): State<Shared>, headers: HeaderMap, Json(body): Json<V
     let model = body["model"].as_str().unwrap_or("");
     if model == "mock-fail" {
         return json_resp(500, json!({"error": {"message": "upstream exploded: secret internal detail"}}));
+    }
+    // Accepts the request (HTTP 200) and then answers with something that is not a completion.
+    if model == "mock-garbage" {
+        return Response::builder().status(200).header(header::CONTENT_TYPE, "application/json").body(Body::from("<html>oops</html>")).unwrap();
+    }
+    // Takes a while before the first byte, like a provider under load.
+    if model == "mock-slow" {
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
     }
     let usage = json!({"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18});
     if body["stream"] == json!(true) {
@@ -73,7 +84,8 @@ async fn chat(State(seen): State<Shared>, headers: HeaderMap, Json(body): Json<V
 /// Model list of the mock provider. `mock-fail` is left out on purpose so the gateway's
 /// start-up check has something to warn about; `mock-extra` is listed but not configured.
 async fn models() -> Response {
-    json_resp(200, json!({"object": "list", "data": [{"id": "mock-model"}, {"id": "mock-cheap"}, {"id": "mock-extra"}]}))
+    let ids = ["mock-model", "mock-cheap", "mock-garbage", "mock-slow", "mock-extra"];
+    json_resp(200, json!({"object": "list", "data": ids.iter().map(|id| json!({"id": id})).collect::<Vec<_>>()}))
 }
 
 async fn last(State(seen): State<Shared>) -> Response {

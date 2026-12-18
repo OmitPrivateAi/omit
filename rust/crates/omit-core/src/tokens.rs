@@ -116,8 +116,10 @@ pub struct Pending {
     pub k: Vec<u8>,
 }
 
-fn token_message(serial: &[u8; 32]) -> Vec<u8> {
-    [TOKEN_DOMAIN, serial].concat()
+/// The signed message binds the token to its epoch and denomination as well as to its serial,
+/// so a signature can never count for another epoch or value, whatever keys are loaded.
+fn token_message(epoch: u64, denom: u8, serial: &[u8; 32]) -> Vec<u8> {
+    [TOKEN_DOMAIN, &epoch.to_be_bytes()[..], &[denom], serial].concat()
 }
 
 fn crypto<T>(r: std::result::Result<T, blind_rsa_signatures::Error>, what: &str) -> Result<T> {
@@ -128,7 +130,7 @@ fn crypto<T>(r: std::result::Result<T, blind_rsa_signatures::Error>, what: &str)
 pub fn blind_new(pk: &Pk, epoch: u64, denom: u8) -> Result<Pending> {
     let mut serial = [0u8; 32];
     rand::fill(&mut serial);
-    let res = crypto(pk.blind(&mut rand::rng(), token_message(&serial)), "blind")?;
+    let res = crypto(pk.blind(&mut rand::rng(), token_message(epoch, denom, &serial)), "blind")?;
     let r = res.msg_randomizer.ok_or_else(|| Error("no randomizer".into()))?;
     Ok(Pending { e: epoch, d: denom, s: serial, r: r.0, m: res.blind_message.0, k: res.secret.0 })
 }
@@ -145,12 +147,12 @@ pub fn finalize(pk: &Pk, p: &Pending, blind_sig: &[u8]) -> Result<Token> {
         secret: Secret(p.k.clone()),
         msg_randomizer: Some(MessageRandomizer(p.r)),
     };
-    let sig = crypto(pk.finalize(&BlindSignature(blind_sig.to_vec()), &res, token_message(&p.s)), "finalize")?;
+    let sig = crypto(pk.finalize(&BlindSignature(blind_sig.to_vec()), &res, token_message(p.e, p.d, &p.s)), "finalize")?;
     Ok(Token { e: p.e, d: p.d, s: p.s, r: p.r, g: sig.0 })
 }
 
 pub fn verify(pk: &Pk, t: &Token) -> bool {
-    pk.verify(&Signature(t.g.clone()), Some(MessageRandomizer(t.r)), token_message(&t.s)).is_ok()
+    pk.verify(&Signature(t.g.clone()), Some(MessageRandomizer(t.r)), token_message(t.e, t.d, &t.s)).is_ok()
 }
 
 /// keccak256 over a domain tag, the key count and each key as `u16be(len) || DER`, where DER is
@@ -227,6 +229,12 @@ impl SecretKeySet {
         for k in &keys {
             ders.push(crypto(crypto(k.public_key(), "public key")?.to_der(), "public key")?);
         }
+        // One key per denomination: a key used twice would let one signature count for two values.
+        let mut sorted: Vec<&Vec<u8>> = ders.iter().collect();
+        sorted.sort();
+        if sorted.windows(2).any(|w| w[0] == w[1]) {
+            return err("key set holds the same key twice");
+        }
         Ok(Self { epoch, public: PublicKeySet::from_ders(epoch, ders)?, keys })
     }
     pub fn to_json(&self) -> Result<String> {
@@ -292,6 +300,22 @@ mod tests {
         assert!(!verify(&set.public.keys[0], &t3));
         let other = small_set(0);
         assert!(!verify(&other.public.keys[0], &t));
+        // Epoch and denomination are part of the signed message: relabelling breaks the
+        // signature even under the very same key.
+        let mut t4 = t.clone();
+        t4.e = 1;
+        assert!(!verify(&set.public.keys[0], &t4));
+        let mut t5 = t.clone();
+        t5.d = 1;
+        assert!(!verify(&set.public.keys[0], &t5));
+    }
+
+    #[test]
+    fn a_key_set_with_a_repeated_key_is_refused() {
+        let set = small_set(0);
+        let mut f: SecretKeyFile = serde_json::from_str(&set.to_json().unwrap()).unwrap();
+        f.keys[2] = f.keys[0].clone();
+        assert!(SecretKeySet::from_json(&serde_json::to_string(&f).unwrap()).is_err());
     }
 
     #[test]

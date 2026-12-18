@@ -13,7 +13,10 @@ const USAGE: &str = "omit-gateway <command>
           [--denoms 21] [--bits 2048]
   keyhash --key-dir <dir> --epoch <n>          print the hash to post with OmitCredits.postKey
   rate    --usd-per-eth <price>                work out next week's rate and print the postRate command
-          --config <file> | --rpc <url> --contract <0x..>     (reads the chain, sends nothing)
+          --config <file>                      (reads the chain, sends nothing; the price table hash that
+                                               goes into the post is taken from this config's models)
+          [--rpc <url>] [--contract <0x..>]    in place of the config's values
+          [--prices-hash <0x..>]               a given price table hash; --config is then not needed
           [--week <n>]                         a given week in place of the next one
 ";
 
@@ -85,12 +88,15 @@ fn run(args: &Args) -> Result<(), String> {
         eprintln!(
             "omit-gateway: listening on {listen}, chain {}, confirmations {}, {} models (price table {}), {} key epochs",
             gw.chain_id,
-            gw.confirmations,
+            gw.depth,
             gw.cfg.models.len(),
-            gw.cfg.price_fingerprint(),
+            hex0x(&gw.cfg.price_table_hash()),
             gw.engine.keys.len()
         );
-        axum::serve(listener, gw.router()).with_graceful_shutdown(shutdown()).await.map_err(|e| e.to_string())
+        let served = axum::serve(listener, gw.router()).with_graceful_shutdown(shutdown()).await.map_err(|e| e.to_string());
+        // Let requests in flight settle: a spend cut off here would be refunded although served.
+        gw.drain().await;
+        served
     })
 }
 
@@ -122,14 +128,20 @@ fn duration_text(secs: u64) -> String {
 fn rate(args: &Args) -> Result<(), String> {
     let price = args.get("usd-per-eth").ok_or("--usd-per-eth <price> is required")?;
     let rate = rate_from_price(price)?;
-    let (rpc_url, contract) = match (args.get_or_env("rpc", "OMIT_RPC_URL"), args.get_or_env("contract", "OMIT_CONTRACT")) {
-        (Some(r), Some(c)) => (r, c),
-        _ => {
-            let path = args.get_or_env("config", "OMIT_CONFIG").ok_or("give --config <file>, or --rpc <url> and --contract <0x..>")?;
-            let cfg = Config::load(&path)?;
-            (cfg.rpc_url, cfg.contract)
-        }
+    let cfg = args.get_or_env("config", "OMIT_CONFIG").map(|path| Config::load(&path)).transpose()?;
+    let from_cfg = |f: fn(&Config) -> String| cfg.as_ref().map(f);
+    let missing = "give --config <file>, or --rpc <url>, --contract <0x..> and --prices-hash <0x..>";
+    let rpc_url = args.get_or_env("rpc", "OMIT_RPC_URL").or_else(|| from_cfg(|c| c.rpc_url.clone())).ok_or(missing)?;
+    let contract = args.get_or_env("contract", "OMIT_CONTRACT").or_else(|| from_cfg(|c| c.contract.clone())).ok_or(missing)?;
+    // The weekly post also commits the hash of the price table the gateway will serve.
+    let prices = match (args.get("prices-hash"), &cfg) {
+        (Some(h), _) => omit_core::hex_decode_32(h).map_err(|_| "--prices-hash must be 32 bytes of hex")?,
+        (None, Some(c)) => c.price_table_hash(),
+        (None, None) => return Err(missing.into()),
     };
+    if prices == [0u8; 32] {
+        return Err("the price table hash must not be zero".into());
+    }
     if omit_core::hex_decode(&contract).map(|a| a.len()).ok() != Some(20) {
         return Err("contract must be a 20-byte hex address".into());
     }
@@ -142,6 +154,7 @@ fn rate(args: &Args) -> Result<(), String> {
         let now = rpc.latest_timestamp().await.map_err(e)?;
         let current = rpc.current_week(&contract).await.map_err(e)?;
         let current_rate = rpc.week_rate(&contract, current).await.map_err(e)?;
+        let current_prices = rpc.week_prices(&contract, current).await.map_err(e)?;
         let week = match args.get("week") {
             Some(w) => w.parse::<u64>().map_err(|_| "--week must be a number")?,
             None => current + 1,
@@ -169,6 +182,7 @@ fn rate(args: &Args) -> Result<(), String> {
         } else {
             println!("target week         : {week} (the running week)");
         }
+        println!("price table hash    : {}", hex0x(&prices));
         if posted != 0 {
             println!("\nWeek {week} already has the rate {posted} on-chain. Rates are write-once: nothing to post.");
             return Ok(());
@@ -176,9 +190,14 @@ fn rate(args: &Args) -> Result<(), String> {
         if current_rate != 0 && (rate as u64 * 4 > current_rate as u64 * 5 || (rate as u64) * 5 < current_rate as u64 * 4) {
             println!("\nWARNING: {rate} differs from the current rate {current_rate} by more than 20%. A posted rate cannot be changed. Check the price.");
         }
+        if current_rate != 0 && week != current && prices != current_prices {
+            println!("\nNOTE: this price table differs from the one committed for the running week. Clients accept only the");
+            println!("table committed for the week they are in: start the gateway with the new table when week {week} starts.");
+        }
         println!("\nRun this with the issuer key (add --rpc-url and your signer: --account, --ledger or --interactive):\n");
-        println!("cast send {contract} \"postRate(uint256,uint32)\" {week} {rate}");
+        println!("cast send {contract} \"postRate(uint256,uint32,bytes32)\" {week} {rate} {}", hex0x(&prices));
         println!("\nThen check: cast call {contract} \"weekRate(uint256)(uint32)\" {week}   (must print {rate})");
+        println!("       and: cast call {contract} \"weekPrices(uint256)(bytes32)\" {week}   (must print the hash above)");
         if current_rate == 0 && week != current {
             println!("\nThe running week {current} has no rate. To reopen buying now, run this command again with --week {current}.");
         }

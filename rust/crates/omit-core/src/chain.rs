@@ -12,6 +12,8 @@ pub struct Rpc {
 
 /// Rate weeks are 7 days, counted from the contract's `genesis` (`OmitCredits.WEEK_LENGTH`).
 pub const WEEK_SECS: u64 = 7 * 24 * 3600;
+/// Key epochs are 30 days, counted from the same `genesis` (`OmitCredits.EPOCH_LENGTH`).
+pub const EPOCH_SECS: u64 = 30 * 24 * 3600;
 /// `OmitCredits.MAX_RATE`: the most top tokens a SMALL deposit can buy.
 pub const MAX_RATE: u32 = 160;
 
@@ -70,10 +72,18 @@ fn parse_qty(v: &Value) -> Result<u64> {
     u64::from_str_radix(s.trim_start_matches("0x"), 16).map_err(|_| Error("rpc: bad quantity".into()))
 }
 
-/// Decodes one `Bought` log for `order_id`. Nothing the node says is taken on trust: the event
-/// signature, the order id and the internal consistency of the values are all rechecked.
-pub fn parse_bought(log: &Value, order_id: &[u8; 32]) -> Result<Bought> {
+/// Decodes one `Bought` log of `contract` for `order_id`. Nothing the node says is taken on
+/// trust: the emitting address, the event signature, the order id and the internal consistency
+/// of the values are all rechecked, and a log marked as removed by a reorg is refused.
+pub fn parse_bought(log: &Value, contract: &str, order_id: &[u8; 32]) -> Result<Bought> {
     let bad = || Error("rpc eth_getLogs: malformed log".into());
+    let address = hex_decode(log.get("address").and_then(Value::as_str).ok_or_else(bad)?)?;
+    if address.len() != 20 || address != hex_decode(contract)? {
+        return Err(bad());
+    }
+    if log.get("removed").and_then(Value::as_bool) == Some(true) {
+        return Err(bad());
+    }
     let topics = log.get("topics").and_then(Value::as_array).ok_or_else(bad)?;
     if topics.len() != 3 {
         return Err(bad());
@@ -100,9 +110,9 @@ pub fn parse_bought(log: &Value, order_id: &[u8; 32]) -> Result<Bought> {
     Ok(Bought { size: size as u8, epoch, top_tokens: top_tokens as u32, week, block })
 }
 
-/// Calldata for `buy(bytes32 orderId)`.
-pub fn buy_calldata(order_id: &[u8; 32]) -> Vec<u8> {
-    [&selector("buy(bytes32)")[..], order_id].concat()
+/// Calldata for `buy(bytes32 orderId, uint32 minTopTokens)`.
+pub fn buy_calldata(order_id: &[u8; 32], min_top_tokens: u32) -> Vec<u8> {
+    [&selector("buy(bytes32,uint32)")[..], order_id, &u64_word(min_top_tokens as u64)].concat()
 }
 
 impl Rpc {
@@ -155,6 +165,12 @@ impl Rpc {
         Ok(rate as u32)
     }
 
+    /// Hash of the model price table committed for `week` (`weekPrices(week)`; zero if none).
+    pub async fn week_prices(&self, contract: &str, week: u64) -> Result<[u8; 32]> {
+        let data = [&selector("weekPrices(uint256)")[..], &u64_word(week)].concat();
+        self.eth_call(contract, &data).await?.try_into().map_err(|_| Error("rpc weekPrices: bad length".into()))
+    }
+
     /// Start of week 0 and epoch 0 (`genesis()`), unix seconds.
     pub async fn genesis(&self, contract: &str) -> Result<u64> {
         word_u64(&self.eth_call(contract, &selector("genesis()")).await?)
@@ -164,6 +180,12 @@ impl Rpc {
     pub async fn latest_timestamp(&self) -> Result<u64> {
         let b = self.call("eth_getBlockByNumber", json!(["latest", false])).await?;
         parse_qty(b.get("timestamp").ok_or_else(|| Error("rpc eth_getBlockByNumber: no timestamp".into()))?)
+    }
+
+    /// Number of the latest finalized block (the `finalized` block tag).
+    pub async fn finalized_block_number(&self) -> Result<u64> {
+        let b = self.call("eth_getBlockByNumber", json!(["finalized", false])).await?;
+        parse_qty(b.get("number").ok_or_else(|| Error("rpc eth_getBlockByNumber: no finalized block".into()))?)
     }
 
     /// keccak256 key set hash posted for `epoch` (zero if none).
@@ -195,7 +217,7 @@ impl Rpc {
             }]);
             let logs = self.call("eth_getLogs", filter).await?;
             if let Some(log) = logs.as_array().and_then(|a| a.first()) {
-                return parse_bought(log, order_id).map(Some);
+                return parse_bought(log, contract, order_id).map(Some);
             }
             if lo == from {
                 return Ok(None);
@@ -213,14 +235,23 @@ mod tests {
     #[test]
     fn selectors_and_topic() {
         // Values checked against `cast sig` / `cast keccak`.
-        assert_eq!(hex_encode(&selector("buy(bytes32)")), include_str!("../sel_buy.txt"));
+        assert_eq!(hex_encode(&selector("buy(bytes32,uint32)")), include_str!("../sel_buy.txt"));
         assert_eq!(hex_encode(&bought_topic()), include_str!("../topic_bought.txt"));
-        assert_eq!(buy_calldata(&[7u8; 32]).len(), 36);
+        let data = buy_calldata(&[7u8; 32], 350);
+        assert_eq!(data.len(), 68);
+        assert_eq!(word_u64(&data[36..]).unwrap(), 350);
+    }
+
+    const CONTRACT: &str = "0x00000000000000000000000000000000000c0de5";
+
+    fn parse_bought(log: &Value, order_id: &[u8; 32]) -> Result<Bought> {
+        super::parse_bought(log, CONTRACT, order_id)
     }
 
     fn log(order: &[u8; 32], epoch: u64, size: u64, top: u64, week: u64) -> Value {
         let data = [u64_word(size), u64_word(top), u64_word(week)].concat();
         json!({
+            "address": CONTRACT.to_uppercase().replace("0X", "0x"),
             "topics": [hex0x(&bought_topic()), hex0x(order), hex0x(&u64_word(epoch))],
             "data": hex0x(&data),
             "blockNumber": "0x2a",
@@ -250,6 +281,17 @@ mod tests {
         let mut wrong_topic = log(&id, 0, 1, 14, 0);
         wrong_topic["topics"][0] = json!(hex0x(&keccak256(b"Bought(bytes32,uint8,uint256)")));
         assert!(parse_bought(&wrong_topic, &id).is_err());
+        // A log of another contract, a log without an address, a log removed by a reorg.
+        let mut elsewhere = log(&id, 0, 1, 14, 0);
+        elsewhere["address"] = json!("0x00000000000000000000000000000000000c0de6");
+        assert!(parse_bought(&elsewhere, &id).is_err());
+        elsewhere.as_object_mut().unwrap().remove("address");
+        assert!(parse_bought(&elsewhere, &id).is_err());
+        let mut removed = log(&id, 0, 1, 14, 0);
+        removed["removed"] = json!(true);
+        assert!(parse_bought(&removed, &id).is_err());
+        removed["removed"] = json!(false);
+        assert!(parse_bought(&removed, &id).is_ok());
     }
 
     #[test]

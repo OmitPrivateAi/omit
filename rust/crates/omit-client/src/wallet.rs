@@ -1,4 +1,4 @@
-//! The client's wallet file: orders (deposit secrets), credit tokens and spends in flight.
+//! The client's wallet file: open orders (deposit secrets), credit tokens and spends in flight.
 //!
 //! Encrypted at rest. Format: magic "OMITW1\n", 16-byte salt, 12-byte nonce, then
 //! ChaCha20-Poly1305 over the JSON state. The key is Argon2id(passphrase, salt) with 64 MiB of
@@ -25,6 +25,9 @@ pub struct Order {
     pub size: u8,
     /// Chain height when the order was created; log scans start here.
     pub from_block: u64,
+    /// Set by earlier versions. A redeemed order is now removed from the wallet together with
+    /// its secret, which would otherwise tie the wallet to its deposit for ever.
+    #[serde(default)]
     pub redeemed: bool,
     /// Blinded messages already prepared for this order. Kept until the signatures are stored,
     /// so a retry sends the same set and the gateway answers it again.
@@ -38,6 +41,19 @@ pub struct PendingSpend {
     pub tokens: Vec<Token>,
     pub change_epoch: u64,
     pub change: Vec<Pending>,
+    /// The most this spend may be charged: the maximum cost of its request, or 0 for a swap.
+    /// Change that says more was charged is refused. None for spends recorded by earlier
+    /// versions.
+    #[serde(default)]
+    pub need: Option<u64>,
+}
+
+/// Freshly redeemed tokens that are not spent before `until` (unix seconds), so that the first
+/// request of a new wallet is not timed to its redeem.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Resting {
+    pub until: u64,
+    pub tokens: Vec<Token>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -52,11 +68,42 @@ pub struct WalletData {
     /// inspection, never counted or spent.
     #[serde(default)]
     pub quarantine: Vec<Token>,
+    /// Tokens the gateway has seen in a request it then refused, one group per request. They
+    /// are never put into another request: each group is exchanged for fresh tokens through
+    /// the gateway's swap endpoint first.
+    #[serde(default)]
+    pub shown: Vec<Vec<Token>>,
+    #[serde(default)]
+    pub resting: Vec<Resting>,
 }
 
 impl WalletData {
     pub fn balance(&self) -> u64 {
         self.tokens.iter().map(Token::value).sum()
+    }
+
+    /// Credits waiting to be swapped because the gateway has already seen their tokens.
+    pub fn shown_balance(&self) -> u64 {
+        self.shown.iter().flatten().map(Token::value).sum()
+    }
+
+    pub fn resting_balance(&self) -> u64 {
+        self.resting.iter().flat_map(|r| &r.tokens).map(Token::value).sum()
+    }
+
+    /// Moves tokens whose rest is over into the spendable set. Returns true if any moved.
+    pub fn release_rested(&mut self, now: u64) -> bool {
+        let (ready, waiting): (Vec<Resting>, Vec<Resting>) = std::mem::take(&mut self.resting).into_iter().partition(|r| r.until <= now);
+        self.resting = waiting;
+        let moved = !ready.is_empty();
+        self.tokens.extend(ready.into_iter().flat_map(|r| r.tokens));
+        moved
+    }
+
+    /// Takes the group of shown tokens that starts with `first` out of the wallet.
+    pub fn take_shown(&mut self, first: &[u8; 32]) -> Option<Vec<Token>> {
+        let i = self.shown.iter().position(|g| g.first().is_some_and(|t| t.s == *first))?;
+        Some(self.shown.remove(i))
     }
 }
 
@@ -211,5 +258,25 @@ mod tests {
         let again = std::fs::read(&path).unwrap();
         assert_ne!(raw[MAGIC.len() + 16..MAGIC.len() + 28], again[MAGIC.len() + 16..MAGIC.len() + 28]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rested_tokens_are_released_on_time() {
+        let tok = |n: u8| Token { e: 0, d: 2, s: [n; 32], r: [0; 32], g: vec![] };
+        let mut d = WalletData::default();
+        d.resting.push(Resting { until: 100, tokens: vec![tok(1), tok(2)] });
+        d.resting.push(Resting { until: 200, tokens: vec![tok(3)] });
+        assert_eq!((d.balance(), d.resting_balance()), (0, 12));
+        assert!(!d.release_rested(99));
+        assert!(d.release_rested(100));
+        assert_eq!((d.balance(), d.resting_balance()), (8, 4));
+        assert!(d.release_rested(1000));
+        assert_eq!((d.balance(), d.resting_balance()), (12, 0));
+        // Shown groups are taken out whole, by their first serial.
+        d.shown.push(vec![tok(7), tok(8)]);
+        assert_eq!(d.shown_balance(), 8);
+        assert!(d.take_shown(&[8; 32]).is_none());
+        assert_eq!(d.take_shown(&[7; 32]).unwrap().len(), 2);
+        assert!(d.shown.is_empty());
     }
 }

@@ -2,7 +2,7 @@
 
 Private AI with anonymous credits. Ask anything. Omit yourself.
 
-Website: https://useomit.xyz
+Website: https://useomit.xyz · X: https://x.com/OmitPrivateAi
 
 Omit is a small program you run on your own computer. It looks like the normal OpenAI API, so any AI app can use it,
 and it keeps three things out of every request:
@@ -17,7 +17,9 @@ and it keeps three things out of every request:
 Answers come from open-weight models served by [Engy](https://engy.ai), always with its zero data retention flag on.
 Omit is independent and is not affiliated with Engy, Tor or the Ethereum Foundation.
 
-> **Status: alpha.** Not yet deployed, not yet independently reviewed. Do not rely on it for anything sensitive yet.
+> **Status: alpha.** Not yet deployed and not audited. One separate AI-run review has been done and its findings
+> fixed ([docs/review-2026-12-18.md](docs/review-2026-12-18.md)); a full end-to-end rehearsal ran on a private
+> mainnet fork with real Tor and real model calls. Do not rely on it for anything sensitive yet.
 
 ## How it works
 
@@ -53,7 +55,8 @@ Read this before you use it.
 - **Not post-quantum.** RSA blind signatures could be forged by a large quantum computer. Unlinkability does not
   depend on that: past spends stay unlinkable.
 
-The full list, with what was fixed and what is still open, is in [docs/self-review.md](docs/self-review.md).
+The full list, with what was fixed and what is still open, is in [docs/self-review.md](docs/self-review.md) and the
+separate review in [docs/review-2026-12-18.md](docs/review-2026-12-18.md).
 
 ## Build
 
