@@ -2,7 +2,7 @@
   "source": "https://engy.ai/pricing",
   "read_on": "2026-12-18",
   "unit": "micro-USD per 1M tokens",
-  "margin_bps": 2000,
+  "margin_bps": 500,
   "models": {
     "ergo-1.0": {
       "input": 650000,

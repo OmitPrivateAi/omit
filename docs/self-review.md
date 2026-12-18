@@ -98,7 +98,8 @@ C6 (L) A blinded change message outside the key's range cannot be signed; that s
 sender loses that part. Only a broken client produces one.
 
 C8 (M) Weekly rate is fixed in advance and cannot be changed. If ETH falls during a week, deposits of that week buy
-more usage in USD than they are worth; the 20% margin and the rounding down absorb about that much. A wrong rate
+more usage in USD than they are worth. The margin is 5% (operating costs only) plus the rounding down, so a
+fall of more than about 5% within a week is a loss the operator carries; post rates conservatively. A wrong rate
 (posted too high, or far ahead) cannot be corrected, only bounded: `MAX_RATE` is 160 and the helper refuses absurd
 prices and warns on a change of more than 20%. Operator risk; see `operations.md`.
 

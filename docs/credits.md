@@ -1,7 +1,7 @@
 # Omit credits and prices
 
-Status: margin 20%, all priced Engy models, and the ETH price behind the credit amounts is set once a week and
-committed on-chain.
+Status: margin 5% (operating costs only), all priced Engy models, and the ETH price behind the credit amounts is set
+once a week and committed on-chain.
 
 ## Unit
 
@@ -59,8 +59,8 @@ The weekly routine for the operator, and what happens when a week is missed, is 
 
     credits_per_1k_tokens = ceil(usd_per_1M_tokens * 2^20 / 1000 * (1 + MARGIN))
 
-MARGIN = 20% (2000 basis points). It covers ETH price movement between deposit and the provider bill, rounding in the
-user's favour on refunds, failed-request costs and operations. Implemented as `omit_core::chat::price_per_1k`; a unit
+MARGIN = 5% (500 basis points), purely for operating costs (server, RPC, failed-request costs, rounding in the
+user's favour on refunds). There is no profit margin. ETH price movement within a week is carried by the operator. Implemented as `omit_core::chat::price_per_1k`; a unit
 test (`example_config_matches_price_formula`) checks that `rust/gateway.example.json` equals this formula applied to
 `rust/engy-prices.json`.
 
@@ -68,21 +68,21 @@ Engy list prices were read from https://engy.ai/pricing on 2026-12-18 (USD per 1
 
 | Model | Engy input | Engy output | Credits per 1k input | Credits per 1k output | Omit USD per 1M input | Omit USD per 1M output |
 |---|---|---|---|---|---|---|
-| `ergo-1.0` | 0.65 | 1.95 | 818 | 2454 | 0.7801 | 2.3403 |
-| `kimi-k3.1-pro` | 0.24 | 6.00 | 302 | 7550 | 0.2880 | 7.2002 |
-| `kimi-k3` | 0.40 | 8.25 | 504 | 10381 | 0.4807 | 9.9001 |
-| `deepseek-v4.1-flash-1214` | 0.06 | 0.24 | 76 | 302 | 0.0725 | 0.2880 |
-| `deepseek-v4.1-flash-1017` | 0.06 | 0.24 | 76 | 302 | 0.0725 | 0.2880 |
-| `deepseek-v4-flash-0731` | 0.045 | 0.09 | 57 | 114 | 0.0544 | 0.1087 |
-| `qwen4-35b-a3b` | 0.042 | 0.252 | 53 | 318 | 0.0505 | 0.3033 |
-| `qwen3.8-27b` | 0.045 | 0.32 | 57 | 403 | 0.0544 | 0.3843 |
-| `qwen3.6-35b-a3b` | 0.045 | 0.30 | 57 | 378 | 0.0544 | 0.3605 |
-| `glm-5.3` | 0.98 | 3.08 | 1234 | 3876 | 1.1768 | 3.6964 |
-| `glm-5.3-flash` | 0.135 | 0.45 | 170 | 567 | 0.1621 | 0.5407 |
-| `glm-5.2` | 0.68 | 1.50 | 856 | 1888 | 0.8163 | 1.8005 |
+| `ergo-1.0` | 0.65 | 1.95 | 716 | 2147 | 0.6828 | 2.0475 |
+| `kimi-k3.1-pro` | 0.24 | 6.00 | 265 | 6607 | 0.2527 | 6.3009 |
+| `kimi-k3` | 0.40 | 8.25 | 441 | 9084 | 0.4206 | 8.6632 |
+| `deepseek-v4.1-flash-1214` | 0.06 | 0.24 | 67 | 265 | 0.0639 | 0.2527 |
+| `deepseek-v4.1-flash-1017` | 0.06 | 0.24 | 67 | 265 | 0.0639 | 0.2527 |
+| `deepseek-v4-flash-0731` | 0.045 | 0.09 | 50 | 100 | 0.0477 | 0.0954 |
+| `qwen4-35b-a3b` | 0.042 | 0.252 | 47 | 278 | 0.0448 | 0.2651 |
+| `qwen3.8-27b` | 0.045 | 0.32 | 50 | 353 | 0.0477 | 0.3366 |
+| `qwen3.6-35b-a3b` | 0.045 | 0.30 | 50 | 331 | 0.0477 | 0.3157 |
+| `glm-5.3` | 0.98 | 3.08 | 1079 | 3392 | 1.0290 | 3.2349 |
+| `glm-5.3-flash` | 0.135 | 0.45 | 149 | 496 | 0.1421 | 0.4730 |
+| `glm-5.2` | 0.68 | 1.50 | 749 | 1652 | 0.7143 | 1.5755 |
 
 Model ids are the ones Engy's `GET /v1/models` returns. The pricing page prints the row of
-`deepseek-v4.1-flash-1017` without the last hyphen ("deepseek-v4.1-flash1017"); an earlier example config copied that
+`deepseek-v4.1-flash-1017` without the last hyphen ("deepseek-v4.1-flash1017"); the first example config copied that
 spelling, which the API does not know. Fixed 2026-12-18.
 
 Not offered:

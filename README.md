@@ -2,6 +2,8 @@
 
 Private AI with anonymous credits. Ask anything. Omit yourself.
 
+Website: https://useomit.xyz
+
 Omit is a small program you run on your own computer. It looks like the normal OpenAI API, so any AI app can use it,
 and it keeps three things out of every request:
 

@@ -8,52 +8,52 @@
   "listen": "127.0.0.1:8402",
   "models": {
     "ergo-1.0": {
-      "input_per_1k": 818,
-      "output_per_1k": 2454
+      "input_per_1k": 716,
+      "output_per_1k": 2147
     },
     "kimi-k3.1-pro": {
-      "input_per_1k": 302,
-      "output_per_1k": 7550
+      "input_per_1k": 265,
+      "output_per_1k": 6607
     },
     "kimi-k3": {
-      "input_per_1k": 504,
-      "output_per_1k": 10381
+      "input_per_1k": 441,
+      "output_per_1k": 9084
     },
     "deepseek-v4.1-flash-1214": {
-      "input_per_1k": 76,
-      "output_per_1k": 302
+      "input_per_1k": 67,
+      "output_per_1k": 265
     },
     "deepseek-v4.1-flash-1017": {
-      "input_per_1k": 76,
-      "output_per_1k": 302
+      "input_per_1k": 67,
+      "output_per_1k": 265
     },
     "deepseek-v4-flash-0731": {
-      "input_per_1k": 57,
-      "output_per_1k": 114
+      "input_per_1k": 50,
+      "output_per_1k": 100
     },
     "qwen4-35b-a3b": {
-      "input_per_1k": 53,
-      "output_per_1k": 318
+      "input_per_1k": 47,
+      "output_per_1k": 278
     },
     "qwen3.8-27b": {
-      "input_per_1k": 57,
-      "output_per_1k": 403
+      "input_per_1k": 50,
+      "output_per_1k": 353
     },
     "qwen3.6-35b-a3b": {
-      "input_per_1k": 57,
-      "output_per_1k": 378
+      "input_per_1k": 50,
+      "output_per_1k": 331
     },
     "glm-5.3": {
-      "input_per_1k": 1234,
-      "output_per_1k": 3876
+      "input_per_1k": 1079,
+      "output_per_1k": 3392
     },
     "glm-5.3-flash": {
-      "input_per_1k": 170,
-      "output_per_1k": 567
+      "input_per_1k": 149,
+      "output_per_1k": 496
     },
     "glm-5.2": {
-      "input_per_1k": 856,
-      "output_per_1k": 1888
+      "input_per_1k": 749,
+      "output_per_1k": 1652
     }
   }
 }
