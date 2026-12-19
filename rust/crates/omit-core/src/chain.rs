@@ -3,11 +3,33 @@
 
 use crate::{err, hex0x, hex_decode, keccak256, Error, Result};
 use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Builds a new HTTP client. Through Tor each new client gets its own circuit, so a retry
+/// leaves through a different exit node.
+pub type ClientFactory = Arc<dyn Fn() -> Result<reqwest::Client> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Rpc {
     client: reqwest::Client,
     url: String,
+    fresh: Option<ClientFactory>,
+}
+
+/// Attempts per RPC call. Public nodes rate-limit busy Tor exits, so a refused call is tried
+/// again after a short wait, on a new circuit when a client factory is set.
+const RPC_ATTEMPTS: u32 = 4;
+
+/// Failures worth another attempt: the request did not reach the node or got no answer, the
+/// node said it is overloaded (HTTP 429, 5xx) or rate-limited (JSON-RPC -32005, 429). Anything
+/// else (a revert, a bad parameter) would fail again the same way.
+fn retryable(status: Option<u16>, rpc_code: Option<i64>) -> bool {
+    match (status, rpc_code) {
+        (_, Some(code)) => code == -32005 || code == 429,
+        (Some(s), None) => s == 429 || s >= 500,
+        (None, None) => true,
+    }
 }
 
 /// Rate weeks are 7 days, counted from the contract's `genesis` (`OmitCredits.WEEK_LENGTH`).
@@ -117,20 +139,49 @@ pub fn buy_calldata(order_id: &[u8; 32], min_top_tokens: u32) -> Vec<u8> {
 
 impl Rpc {
     pub fn new(client: reqwest::Client, url: impl Into<String>) -> Self {
-        Self { client, url: url.into() }
+        Self { client, url: url.into(), fresh: None }
+    }
+
+    /// Retries use a new client from `fresh` (a new Tor circuit) instead of the first one.
+    pub fn with_fresh_clients(mut self, fresh: ClientFactory) -> Self {
+        self.fresh = Some(fresh);
+        self
     }
 
     async fn call(&self, method: &str, params: Value) -> Result<Value> {
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let mut client = self.client.clone();
+        let mut attempt = 1;
+        loop {
+            match self.call_once(&client, method, &body).await {
+                Ok(v) => return Ok(v),
+                Err((e, again)) if !again || attempt >= RPC_ATTEMPTS => return Err(e),
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_secs(1 << (attempt - 1))).await;
+                    if let Some(fresh) = &self.fresh {
+                        client = fresh()?;
+                    }
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
+    /// One attempt. The error says whether another attempt could succeed.
+    async fn call_once(&self, client: &reqwest::Client, method: &str, body: &Value) -> std::result::Result<Value, (Error, bool)> {
         // Errors carry the method name only: RPC URLs can embed provider keys.
-        let fail = |what: &str| Error(format!("rpc {method}: {what}"));
-        let resp = self.client.post(&self.url).json(&body).send().await.map_err(|_| fail("request failed"))?;
-        let v: Value = resp.json().await.map_err(|_| fail("bad response"))?;
+        let fail = |what: &str, again: bool| (Error(format!("rpc {method}: {what}")), again);
+        let resp = client.post(&self.url).json(body).send().await.map_err(|_| fail("request failed", retryable(None, None)))?;
+        let status = resp.status().as_u16();
+        let v: Value = match resp.json().await {
+            Ok(v) => v,
+            Err(_) => return Err(fail("bad response", retryable(Some(status), None))),
+        };
         if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
             let code = e.get("code").and_then(Value::as_i64).unwrap_or(0);
-            return Err(fail(&format!("error code {code}")));
+            return Err(fail(&format!("error code {code}"), retryable(Some(status), Some(code))));
         }
-        v.get("result").cloned().ok_or_else(|| fail("no result"))
+        v.get("result").cloned().ok_or_else(|| fail("no result", false))
     }
 
     pub async fn block_number(&self) -> Result<u64> {
@@ -299,6 +350,19 @@ mod tests {
         assert_eq!([1u8, 2, 3].map(|s| size_multiplier(s).unwrap()), [1, 5, 25]);
         assert!(size_multiplier(0).is_none() && size_multiplier(4).is_none());
         assert!(MAX_RATE as usize * 25 <= crate::tokens::MAX_REDEEM_MESSAGES);
+    }
+
+    #[test]
+    fn only_rate_limits_and_lost_requests_are_retried() {
+        assert!(retryable(None, None));
+        assert!(retryable(Some(429), None));
+        assert!(retryable(Some(503), None));
+        assert!(!retryable(Some(200), None));
+        assert!(!retryable(Some(404), None));
+        assert!(retryable(Some(200), Some(-32005)));
+        assert!(retryable(Some(429), Some(429)));
+        assert!(!retryable(Some(200), Some(-32000)));
+        assert!(!retryable(Some(200), Some(3)));
     }
 
     #[test]

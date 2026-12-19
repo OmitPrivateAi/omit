@@ -31,6 +31,13 @@ impl Net {
         }
         b.build().map_err(|_| Error("cannot build http client".into()))
     }
+
+    /// An RPC reader whose retries each go out on a new client, so a rate-limited Tor exit
+    /// is left behind.
+    pub fn rpc(&self, url: impl Into<String>) -> Result<Rpc> {
+        let net = self.clone();
+        Ok(Rpc::new(self.client(60)?, url).with_fresh_clients(std::sync::Arc::new(move || net.client(60))))
+    }
 }
 
 pub fn is_loopback_host(host: &str) -> bool {

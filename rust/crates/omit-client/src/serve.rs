@@ -12,7 +12,6 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
-use omit_core::chain::Rpc;
 use omit_core::chat::{canonicalize_system, sanitize, ModelPrice, MAX_OUTPUT_TOKENS};
 use omit_core::tokens::{Token, MAX_SPEND_TOKENS, VALID_EPOCHS};
 use omit_core::{keccak256, ApiError, Error, Result};
@@ -84,7 +83,7 @@ pub struct Local {
 /// uses its own circuit.
 pub async fn load_view(net: &Net, gateway: &str, rpc_url: &str, contract: &str) -> Result<View> {
     let info = api::fetch_keys(&net.client(60)?, gateway).await?;
-    let rpc = Rpc::new(net.client(60)?, rpc_url);
+    let rpc = net.rpc(rpc_url)?;
     api::verify_keys(&rpc, contract, &info).await?;
     let current_epoch = rpc.current_epoch(contract).await?;
     if !info.sets.contains_key(&current_epoch) {

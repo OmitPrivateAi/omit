@@ -112,7 +112,7 @@ impl Ctx {
         Net { socks: Some(self.setting("socks", "OMIT_SOCKS", &self.settings.socks).unwrap_or_else(|| "127.0.0.1:9050".into())) }
     }
     fn rpc(&self, net: &Net) -> Result<Rpc> {
-        Ok(Rpc::new(net.client(60)?, self.rpc_url()?))
+        net.rpc(self.rpc_url()?)
     }
 
     fn passphrase(&self) -> Result<String> {
