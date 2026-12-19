@@ -17,7 +17,7 @@ and it keeps three things out of every request:
 Answers come from open-weight models served by [Engy](https://engy.ai), always with its zero data retention flag on.
 Omit is independent and is not affiliated with Engy, Tor or the Ethereum Foundation.
 
-> **Status: alpha.** Not yet deployed and not audited. One separate AI-run review has been done and its findings
+> **Status: alpha, live on Ethereum mainnet since 19 December 2026.** Not audited. One separate AI-run review has been done and its findings
 > fixed ([docs/review-2026-12-18.md](docs/review-2026-12-18.md)); a full end-to-end rehearsal ran on a private
 > mainnet fork with real Tor and real model calls. Do not rely on it for anything sensitive yet.
 
@@ -86,13 +86,20 @@ cd omit/contracts && forge test
 Tor must be running locally (SOCKS on 127.0.0.1:9050).
 
 ```sh
-omit init --gateway <gateway url> --rpc <ethereum rpc url> --contract <OmitCredits address>
+omit init --gateway http://clq75preox3wtxlyp5rxzetna7sm6ytdxmqqkkzfhgxuffqmtz5cn5id.onion \
+          --rpc https://ethereum-rpc.publicnode.com \
+          --contract 0xAf8d301Af0465913deF5ADA9e81EA52e87fd185F
 omit wallet buy --size small      # pay the printed amount from any wallet
 omit wallet redeem
 omit serve                        # then point your app at http://127.0.0.1:8787/v1
 ```
 
-The gateway address and contract address will be published here when Omit goes live.
+Live addresses (also on [useomit.xyz](https://useomit.xyz/#start)):
+
+- Gateway (Tor onion service): `clq75preox3wtxlyp5rxzetna7sm6ytdxmqqkkzfhgxuffqmtz5cn5id.onion`
+- OmitCredits on Ethereum mainnet: [`0xAf8d301Af0465913deF5ADA9e81EA52e87fd185F`](https://etherscan.io/address/0xAf8d301Af0465913deF5ADA9e81EA52e87fd185F#code) (source verified)
+
+Any Ethereum RPC works for `--rpc`; the client reaches it over Tor.
 
 ## Inspiration
 

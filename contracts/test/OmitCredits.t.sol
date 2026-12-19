@@ -124,7 +124,7 @@ contract OmitCreditsTest is Test {
     function test_sweepToTreasury() public {
         vm.prank(buyer);
         credits.buy{value: 0.25 ether}(_order("s"), 0);
-        credits.sweep();
+        credits.forwardFunds();
         assertEq(treasury.balance, 0.25 ether);
         assertEq(address(credits).balance, 0);
     }
@@ -138,7 +138,7 @@ contract OmitCreditsTest is Test {
         vm.prank(buyer);
         c.buy{value: 0.01 ether}(_order("r"), 0);
         vm.expectRevert(OmitCredits.SweepFailed.selector);
-        c.sweep();
+        c.forwardFunds();
     }
 
     function test_plainEthTransferRejected() public {

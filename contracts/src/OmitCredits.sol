@@ -53,7 +53,7 @@ contract OmitCredits {
     event Bought(bytes32 indexed orderId, uint8 size, uint256 indexed epoch, uint32 topTokens, uint256 week);
     event KeyPosted(uint256 indexed epoch, bytes32 keyHash);
     event RatePosted(uint256 indexed week, uint32 topTokensPerSmall, bytes32 priceTableHash);
-    event Swept(uint256 amount);
+    event Forwarded(uint256 amount);
 
     error NotIssuer();
     error WrongAmount();
@@ -148,10 +148,10 @@ contract OmitCredits {
     }
 
     /// @notice Send the whole balance to the treasury. Anyone can call.
-    function sweep() external {
+    function forwardFunds() external {
         uint256 amount = address(this).balance;
         (bool ok,) = treasury.call{value: amount}("");
         if (!ok) revert SweepFailed();
-        emit Swept(amount);
+        emit Forwarded(amount);
     }
 }
