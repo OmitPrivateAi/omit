@@ -15,7 +15,7 @@ request is a security bug, not only a crash or a loss of funds.
 
 ## How to report
 
-Email security@[domain to be set] with the details and, if you can, a proof of concept. You do not need to give your
+Email OmitPrivateAi@proton.me (subject starting with "Security") with the details and, if you can, a proof of concept. You do not need to give your
 name. Please do not open a public issue for an unfixed security bug.
 
 We aim to reply within 3 days and to fix serious issues within 14 days. We will credit you in the release notes if
